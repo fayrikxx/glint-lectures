@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use glint_core::{Analysis, AnalysisState, CropArea, SlotWait};
+use glint_core::{Analysis, AnalysisState, CropArea, Load, SlotWait};
 use serde::Serialize;
 
 use crate::capture::{CaptureFeed, CaptureState};
@@ -56,6 +56,9 @@ pub struct Shared {
 struct Status {
     state: AnalysisState,
     since: Instant,
+    ms_per_frame: Option<f64>,
+    cpu: f64,
+    skipped: u64,
     recording: Option<String>,
 }
 
@@ -66,6 +69,12 @@ pub struct AnalysisReport {
     state: &'static str,
     /// How long the state has lasted so far.
     seconds: f64,
+    /// The median time a frame took over the last minute.
+    ms_per_frame: Option<f64>,
+    /// Percent of one core spent analyzing since the capture started.
+    cpu: f64,
+    /// Frames that were replaced by newer ones before the analysis got to them.
+    skipped: u64,
     /// What the frame recorder of dev builds is doing, when it's switched on.
     recording: Option<String>,
 }
@@ -77,6 +86,9 @@ impl Default for Shared {
             status: Mutex::new(Status {
                 state: AnalysisState::Changing,
                 since: Instant::now(),
+                ms_per_frame: None,
+                cpu: 0.0,
+                skipped: 0,
                 recording: None,
             }),
         }
@@ -101,6 +113,9 @@ impl Shared {
                 AnalysisState::Paused => "paused",
             },
             seconds: status.since.elapsed().as_secs_f64(),
+            ms_per_frame: status.ms_per_frame,
+            cpu: status.cpu,
+            skipped: status.skipped,
             recording: status.recording.clone(),
         }
     }
@@ -135,6 +150,7 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
     let mut analysis = Analysis::new();
     let mut pause = PauseRule::default();
     let mut recorder = Recorder::from_env();
+    let mut load = Load::new();
     let mut running = true;
     let mut last_id = 0;
 
@@ -146,6 +162,7 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
         let frame = match feed.frames.wait_newer(last_id, wait) {
             SlotWait::Frame { id, frame } => {
                 last_id = id;
+                load.frame(id);
                 Some(frame)
             }
             SlotWait::TimedOut => None,
@@ -161,17 +178,27 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
             recorder.running(now, should_run);
             running = should_run;
         }
+        let crop = shared.crop();
+        if let Some(frame) = &frame {
+            recorder.frame(frame, crop, now);
+        }
+
+        // Timed without the recorder above: that's a dev tool, not part of the analysis.
+        let working = Instant::now();
+        let with_frame = frame.is_some();
         // The full frame is let go of right after it's shrunk, so capture can reuse it.
         if let Some(frame) = frame {
-            let crop = shared.crop();
-            recorder.frame(&frame, crop, now);
             analysis.push(&frame, crop.unwrap_or(CropArea::WHOLE), now);
         }
         analysis.tick(now);
+        load.worked(now, working.elapsed(), with_frame);
 
         *lock(&shared.status) = Status {
             state: analysis.state(),
             since: started + analysis.since(),
+            ms_per_frame: load.per_frame(now).map(|time| time.as_secs_f64() * 1000.0),
+            cpu: load.cpu_share(now) * 100.0,
+            skipped: load.skipped(),
             recording: recorder.status(),
         };
     }
