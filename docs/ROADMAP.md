@@ -18,7 +18,7 @@ Each stage should end with something that runs. Order matters more than dates.
 
 ## 2. Slide detection
 
-- [ ] Analyze frames on a background thread that stays out of the way of other programs: a downscaled copy of the slide area, with stillness measured in time (a window that doesn't change sends no frames at all)
+- [x] Analyze frames on a background thread that stays out of the way of other programs: a downscaled copy of the slide area, with stillness measured in time (a window that doesn't change sends no frames at all)
 - [ ] Replay recorded captures through the detector to measure it on real lectures: missed slides, extra slides, delay
 - [ ] Count a new slide when the slide area changes enough and then stays still (~1.5 s), and keep its sharpest frame
 - [ ] Show the slides found so far as a strip of thumbnails under the preview
