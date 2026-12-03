@@ -21,7 +21,14 @@ export type CropArea = { left: number; top: number; right: number; bottom: numbe
 type Point = { x: number; y: number };
 type Size = { width: number; height: number };
 
-type AnalysisReport = { state: string; seconds: number; recording: string | null };
+type AnalysisReport = {
+  state: string;
+  seconds: number;
+  msPerFrame: number | null;
+  busy: number;
+  skipped: number;
+  recording: string | null;
+};
 
 type CaptureStatus = {
   sessionId: number;
@@ -235,10 +242,7 @@ export default function CaptureView({ sessionId, target, initialCrop, onStop }: 
       </div>
 
       {analysis && !finished && (
-        <p className="capture-status">
-          {analysis.state} {analysis.seconds.toFixed(1)} s
-          {analysis.recording && ` · ${analysis.recording}`}
-        </p>
+        <p className="capture-status">{devLine(analysis)}</p>
       )}
 
       <div className="capture-foot">
@@ -329,6 +333,19 @@ function boxStyle(box: CropArea): CSSProperties {
 // .capture-image takes the frame's aspect ratio from this variable.
 function ratioStyle(size: Size): CSSProperties {
   return { "--frame-ratio": size.width / size.height } as CSSProperties;
+}
+
+/** The dev build line: `still 4.2 s · 1.1 ms/frame · busy 0.4% · skipped 0`. */
+function devLine(analysis: AnalysisReport): string {
+  const parts = [`${analysis.state} ${analysis.seconds.toFixed(1)} s`];
+  if (analysis.msPerFrame !== null) {
+    parts.push(`${analysis.msPerFrame.toFixed(1)} ms/frame`);
+  }
+  parts.push(`busy ${analysis.busy.toFixed(1)}%`, `skipped ${analysis.skipped}`);
+  if (analysis.recording) {
+    parts.push(analysis.recording);
+  }
+  return parts.join(" · ");
 }
 
 function statusText(state: number, failure: string | null): string {

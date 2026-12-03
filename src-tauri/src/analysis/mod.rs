@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use glint_core::{Analysis, AnalysisState, CropArea, SlotWait};
+use glint_core::{Analysis, AnalysisState, CropArea, Load, SlotWait};
 use serde::Serialize;
 
 use crate::capture::{CaptureFeed, CaptureState};
@@ -56,6 +56,9 @@ pub struct Shared {
 struct Status {
     state: AnalysisState,
     since: Instant,
+    ms_per_frame: Option<f64>,
+    busy: f64,
+    skipped: u64,
     recording: Option<String>,
 }
 
@@ -66,6 +69,13 @@ pub struct AnalysisReport {
     state: &'static str,
     /// How long the state has lasted so far.
     seconds: f64,
+    /// The median time a frame took over the last minute.
+    ms_per_frame: Option<f64>,
+    /// Percent of the time spent analyzing since the capture started. It's time on the
+    /// clock, so EcoQoS and low clocks stretch it.
+    busy: f64,
+    /// Frames that were replaced by newer ones before the analysis got to them.
+    skipped: u64,
     /// What the frame recorder of dev builds is doing, when it's switched on.
     recording: Option<String>,
 }
@@ -77,6 +87,9 @@ impl Default for Shared {
             status: Mutex::new(Status {
                 state: AnalysisState::Changing,
                 since: Instant::now(),
+                ms_per_frame: None,
+                busy: 0.0,
+                skipped: 0,
                 recording: None,
             }),
         }
@@ -101,6 +114,9 @@ impl Shared {
                 AnalysisState::Paused => "paused",
             },
             seconds: status.since.elapsed().as_secs_f64(),
+            ms_per_frame: status.ms_per_frame,
+            busy: status.busy,
+            skipped: status.skipped,
             recording: status.recording.clone(),
         }
     }
@@ -131,10 +147,15 @@ pub fn start(feed: Arc<CaptureFeed>, shared: Arc<Shared>) -> Result<AnalysisThre
 }
 
 fn run(feed: &CaptureFeed, shared: &Shared) {
+    // Without EcoQoS the thread just runs like any other.
+    #[cfg(windows)]
+    let _ = prefer_efficiency();
+
     let started = Instant::now();
     let mut analysis = Analysis::new();
     let mut pause = PauseRule::default();
     let mut recorder = Recorder::from_env();
+    let mut load = Load::new();
     let mut running = true;
     let mut last_id = 0;
 
@@ -146,6 +167,7 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
         let frame = match feed.frames.wait_newer(last_id, wait) {
             SlotWait::Frame { id, frame } => {
                 last_id = id;
+                load.frame(id);
                 Some(frame)
             }
             SlotWait::TimedOut => None,
@@ -161,17 +183,27 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
             recorder.running(now, should_run);
             running = should_run;
         }
+        let crop = shared.crop();
+        if let Some(frame) = &frame {
+            recorder.frame(frame, crop, now);
+        }
+
+        // Timed without the recorder above: that's a dev tool, not part of the analysis.
+        let working = Instant::now();
+        let with_frame = frame.is_some();
         // The full frame is let go of right after it's shrunk, so capture can reuse it.
         if let Some(frame) = frame {
-            let crop = shared.crop();
-            recorder.frame(&frame, crop, now);
             analysis.push(&frame, crop.unwrap_or(CropArea::WHOLE), now);
         }
         analysis.tick(now);
+        load.worked(now, working.elapsed(), with_frame);
 
         *lock(&shared.status) = Status {
             state: analysis.state(),
             since: started + analysis.since(),
+            ms_per_frame: load.per_frame(now).map(|time| time.as_secs_f64() * 1000.0),
+            busy: load.busy_share(now) * 100.0,
+            skipped: load.skipped(),
             recording: recorder.status(),
         };
     }
@@ -202,6 +234,36 @@ impl PauseRule {
                 false
             }
         }
+    }
+}
+
+/// Asks Windows to run the calling thread efficiently (EcoQoS): it may move to efficiency
+/// cores and lower clocks, leaving the fast cores to games and other programs.
+///
+/// The priority stays normal. A lower one saves nothing at about 1% of a core, and under
+/// a game that keeps every core busy it could keep the thread off the CPU for seconds.
+#[cfg(windows)]
+fn prefer_efficiency() -> windows::core::Result<()> {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        ThreadPowerThrottling,
+    };
+
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: the pointer and size describe `state`, which outlives the call, and the
+    // pseudo handle from GetCurrentThread stands for this thread and needs no closing.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        )
     }
 }
 
@@ -265,5 +327,88 @@ mod tests {
         feed.frames.close();
         drop(thread);
         assert!(closed_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_thread_gets_ecoqos() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+
+        // On a thread of its own, so the test runner's thread keeps its settings.
+        let (set, read) = thread::spawn(|| {
+            let set = prefer_efficiency();
+            let mut state = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ..Default::default()
+            };
+            // SAFETY: the pointer and size describe `state`, which outlives the call.
+            let read = unsafe {
+                GetThreadInformation(
+                    GetCurrentThread(),
+                    ThreadPowerThrottling,
+                    (&raw mut state).cast(),
+                    size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+                )
+            };
+            (set, read.map(|()| state))
+        })
+        .join()
+        .unwrap();
+
+        assert!(set.is_ok(), "{set:?}");
+        // Not every Windows version reads the setting back. Where it can't, the call
+        // succeeding above is all there is to check.
+        if let Ok(state) = read {
+            assert_eq!(
+                state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                THREAD_POWER_THROTTLING_EXECUTION_SPEED
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "keeps every core busy for 5 s; run cargo test -p glint --release -- --ignored busy --nocapture"]
+    fn keeps_up_while_every_core_is_busy() {
+        use crate::capture::next_frame_id;
+        use std::num::NonZeroUsize;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let cores = thread::available_parallelism().map_or(4, NonZeroUsize::get);
+        let spinners: Vec<_> = (0..cores)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+
+        let feed = Arc::new(CaptureFeed::new());
+        let shared = Arc::new(Shared::default());
+        let analysis = start(Arc::clone(&feed), Arc::clone(&shared)).unwrap();
+        let frames = [40, 200]
+            .map(|value| BgraFrame::new(1920, 1080, vec![value; 1920 * 1080 * 4]).unwrap());
+        for step in 0..20 {
+            feed.frames
+                .publish(next_frame_id(), frames[step % 2].clone());
+            thread::sleep(Duration::from_millis(250));
+        }
+        let report = shared.report();
+
+        stop.store(true, Ordering::Relaxed);
+        for spinner in spinners {
+            let _ = spinner.join();
+        }
+        feed.frames.close();
+        drop(analysis);
+        // Printed, not checked: how much CPU a loaded CI runner leaves is anyone's guess.
+        println!("{cores} busy threads: {report:?}");
     }
 }

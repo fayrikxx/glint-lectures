@@ -6,6 +6,7 @@ mod crop;
 /// per frame. Dev builds write them, `examples/replay.rs` reads them.
 pub mod dump_format;
 mod frame;
+mod load;
 mod rect;
 pub mod replay;
 mod slot;
@@ -16,5 +17,6 @@ pub use analysis::{Analysis, AnalysisState};
 pub use bgra::{BgraFrame, RgbaImage};
 pub use crop::CropArea;
 pub use frame::Frame;
+pub use load::Load;
 pub use rect::Rect;
 pub use slot::{FrameSlot, SlotWait};
