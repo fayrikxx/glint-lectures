@@ -57,7 +57,7 @@ struct Status {
     state: AnalysisState,
     since: Instant,
     ms_per_frame: Option<f64>,
-    cpu: f64,
+    busy: f64,
     skipped: u64,
     recording: Option<String>,
 }
@@ -71,8 +71,9 @@ pub struct AnalysisReport {
     seconds: f64,
     /// The median time a frame took over the last minute.
     ms_per_frame: Option<f64>,
-    /// Percent of one core spent analyzing since the capture started.
-    cpu: f64,
+    /// Percent of the time spent analyzing since the capture started. It's time on the
+    /// clock, so EcoQoS and low clocks stretch it.
+    busy: f64,
     /// Frames that were replaced by newer ones before the analysis got to them.
     skipped: u64,
     /// What the frame recorder of dev builds is doing, when it's switched on.
@@ -87,7 +88,7 @@ impl Default for Shared {
                 state: AnalysisState::Changing,
                 since: Instant::now(),
                 ms_per_frame: None,
-                cpu: 0.0,
+                busy: 0.0,
                 skipped: 0,
                 recording: None,
             }),
@@ -114,7 +115,7 @@ impl Shared {
             },
             seconds: status.since.elapsed().as_secs_f64(),
             ms_per_frame: status.ms_per_frame,
-            cpu: status.cpu,
+            busy: status.busy,
             skipped: status.skipped,
             recording: status.recording.clone(),
         }
@@ -201,7 +202,7 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
             state: analysis.state(),
             since: started + analysis.since(),
             ms_per_frame: load.per_frame(now).map(|time| time.as_secs_f64() * 1000.0),
-            cpu: load.cpu_share(now) * 100.0,
+            busy: load.busy_share(now) * 100.0,
             skipped: load.skipped(),
             recording: recorder.status(),
         };

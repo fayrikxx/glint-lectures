@@ -25,7 +25,7 @@ type AnalysisReport = {
   state: string;
   seconds: number;
   msPerFrame: number | null;
-  cpu: number;
+  busy: number;
   skipped: number;
   recording: string | null;
 };
@@ -335,13 +335,13 @@ function ratioStyle(size: Size): CSSProperties {
   return { "--frame-ratio": size.width / size.height } as CSSProperties;
 }
 
-/** The dev build line: `still 4.2 s · 1.1 ms/frame · CPU 0.4% · skipped 0`. */
+/** The dev build line: `still 4.2 s · 1.1 ms/frame · busy 0.4% · skipped 0`. */
 function devLine(analysis: AnalysisReport): string {
   const parts = [`${analysis.state} ${analysis.seconds.toFixed(1)} s`];
   if (analysis.msPerFrame !== null) {
     parts.push(`${analysis.msPerFrame.toFixed(1)} ms/frame`);
   }
-  parts.push(`CPU ${analysis.cpu.toFixed(1)}%`, `skipped ${analysis.skipped}`);
+  parts.push(`busy ${analysis.busy.toFixed(1)}%`, `skipped ${analysis.skipped}`);
   if (analysis.recording) {
     parts.push(analysis.recording);
   }

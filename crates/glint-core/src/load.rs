@@ -46,8 +46,10 @@ impl Load {
         }
     }
 
-    /// The share of `elapsed` spent working, from 0 to 1.
-    pub fn cpu_share(&self, elapsed: Duration) -> f64 {
+    /// The share of `elapsed` spent working, from 0 to 1. It's time on the clock, so low
+    /// clocks and EcoQoS stretch it: it tells how busy the thread is, not how much of a
+    /// fast core it takes.
+    pub fn busy_share(&self, elapsed: Duration) -> f64 {
         if elapsed.is_zero() {
             return 0.0;
         }
@@ -102,11 +104,11 @@ mod tests {
     }
 
     #[test]
-    fn cpu_share_is_work_over_time() {
+    fn busy_share_is_work_over_time() {
         let mut load = Load::new();
         load.worked(at(0.5), ms(10), true);
-        assert!((load.cpu_share(at(1.0)) - 0.01).abs() < 1e-9);
-        assert!(load.cpu_share(Duration::ZERO).abs() < 1e-9);
+        assert!((load.busy_share(at(1.0)) - 0.01).abs() < 1e-9);
+        assert!(load.busy_share(Duration::ZERO).abs() < 1e-9);
     }
 
     #[test]
