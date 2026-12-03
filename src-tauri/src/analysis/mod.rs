@@ -146,6 +146,10 @@ pub fn start(feed: Arc<CaptureFeed>, shared: Arc<Shared>) -> Result<AnalysisThre
 }
 
 fn run(feed: &CaptureFeed, shared: &Shared) {
+    // Without EcoQoS the thread just runs like any other.
+    #[cfg(windows)]
+    let _ = prefer_efficiency();
+
     let started = Instant::now();
     let mut analysis = Analysis::new();
     let mut pause = PauseRule::default();
@@ -232,6 +236,36 @@ impl PauseRule {
     }
 }
 
+/// Asks Windows to run the calling thread efficiently (EcoQoS): it may move to efficiency
+/// cores and lower clocks, leaving the fast cores to games and other programs.
+///
+/// The priority stays normal. A lower one saves nothing at about 1% of a core, and under
+/// a game that keeps every core busy it could keep the thread off the CPU for seconds.
+#[cfg(windows)]
+fn prefer_efficiency() -> windows::core::Result<()> {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        ThreadPowerThrottling,
+    };
+
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: the pointer and size describe `state`, which outlives the call, and the
+    // pseudo handle from GetCurrentThread stands for this thread and needs no closing.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+}
+
 // Every change made under these locks is a single assignment, so a panic elsewhere can't
 // leave them half-updated and a poisoned lock is still fine to use.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -292,5 +326,88 @@ mod tests {
         feed.frames.close();
         drop(thread);
         assert!(closed_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_thread_gets_ecoqos() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+
+        // On a thread of its own, so the test runner's thread keeps its settings.
+        let (set, read) = thread::spawn(|| {
+            let set = prefer_efficiency();
+            let mut state = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ..Default::default()
+            };
+            // SAFETY: the pointer and size describe `state`, which outlives the call.
+            let read = unsafe {
+                GetThreadInformation(
+                    GetCurrentThread(),
+                    ThreadPowerThrottling,
+                    (&raw mut state).cast(),
+                    size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+                )
+            };
+            (set, read.map(|()| state))
+        })
+        .join()
+        .unwrap();
+
+        assert!(set.is_ok(), "{set:?}");
+        // Not every Windows version reads the setting back. Where it can't, the call
+        // succeeding above is all there is to check.
+        if let Ok(state) = read {
+            assert_eq!(
+                state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                THREAD_POWER_THROTTLING_EXECUTION_SPEED
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "keeps every core busy for 5 s; run cargo test -p glint --release -- --ignored busy --nocapture"]
+    fn keeps_up_while_every_core_is_busy() {
+        use crate::capture::next_frame_id;
+        use std::num::NonZeroUsize;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let cores = thread::available_parallelism().map_or(4, NonZeroUsize::get);
+        let spinners: Vec<_> = (0..cores)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+
+        let feed = Arc::new(CaptureFeed::new());
+        let shared = Arc::new(Shared::default());
+        let analysis = start(Arc::clone(&feed), Arc::clone(&shared)).unwrap();
+        let frames = [40, 200]
+            .map(|value| BgraFrame::new(1920, 1080, vec![value; 1920 * 1080 * 4]).unwrap());
+        for step in 0..20 {
+            feed.frames
+                .publish(next_frame_id(), frames[step % 2].clone());
+            thread::sleep(Duration::from_millis(250));
+        }
+        let report = shared.report();
+
+        stop.store(true, Ordering::Relaxed);
+        for spinner in spinners {
+            let _ = spinner.join();
+        }
+        feed.frames.close();
+        drop(analysis);
+        // Printed, not checked: how much CPU a loaded CI runner leaves is anyone's guess.
+        println!("{cores} busy threads: {report:?}");
     }
 }
