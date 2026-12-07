@@ -100,6 +100,18 @@ impl Recorder {
         }
     }
 
+    /// The capture ended at `now`. An `end` row tells the replay how long it ran, so a
+    /// last slide gets decided there the same way it was live.
+    pub(super) fn end(&mut self, now: Duration) {
+        let result = match &mut self.recording {
+            Some(recording) => recording.event(now, Event::End),
+            None => Ok(()),
+        };
+        if let Err(reason) = result {
+            self.stop(reason);
+        }
+    }
+
     pub(super) fn status(&self) -> Option<String> {
         self.note.clone().or_else(|| {
             self.recording
