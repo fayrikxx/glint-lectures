@@ -132,6 +132,10 @@ pub struct Score {
     pub extras: Vec<Extra>,
     /// New slides decided on pictures from an ignored part. They count neither way.
     pub ignored_decisions: usize,
+    /// Slide labels whose slide made it into the result in its last state.
+    pub covered: usize,
+    /// Of those, the slides where every build also got a picture before the next one.
+    pub covered_strictly: usize,
 }
 
 /// A label and the new slide decided for it.
@@ -217,6 +221,8 @@ impl Score {
         self.missed.extend_from_slice(&other.missed);
         self.extras.extend_from_slice(&other.extras);
         self.ignored_decisions += other.ignored_decisions;
+        self.covered += other.covered;
+        self.covered_strictly += other.covered_strictly;
     }
 }
 
@@ -227,6 +233,11 @@ impl Score {
 /// the first new slide after the last pair that was decided between [`LATE_LABEL`] before
 /// it and [`DECISION_WAIT`] after it, or [`EDGE_WAIT`] at the edge. Which slide a picture
 /// shows goes by when it showed up instead, against labels moved back by `LATE_LABEL`.
+///
+/// A slide is covered when the final picture of some slide in the result showed up on it
+/// after its last build. Each new slide starts a picture and each edit replaces the latest
+/// one, so an edit that came with the next slide takes this slide's picture away. Strictly
+/// covered also needs a picture after every build, before the next one.
 pub fn score(labels: &[Label], events: &[SlideEvent], end: Duration) -> Score {
     let mut labels = labels.to_vec();
     labels.sort_by_key(|label| label.time);
@@ -300,6 +311,45 @@ pub fn score(labels: &[Label], events: &[SlideEvent], end: Duration) -> Score {
             at_build,
             after_resize: event.after_geometry_change,
         });
+    }
+
+    let mut finals = Vec::new();
+    for event in &events {
+        match (event.kind, finals.last_mut()) {
+            (SlideKind::Edit, Some(last)) => *last = event.changed_at,
+            _ => finals.push(event.changed_at),
+        }
+    }
+    for stretch in &stretches {
+        if labels[stretch.label].kind != LabelKind::Slide {
+            continue;
+        }
+        let builds: Vec<Duration> = labels
+            .iter()
+            .filter(|label| {
+                label.kind == LabelKind::Build
+                    && label.time >= stretch.start
+                    && stretch.stop.is_none_or(|stop| label.time < stop)
+            })
+            .map(|label| label.time)
+            .collect();
+        let last_state = builds.last().copied().unwrap_or(stretch.start);
+        if !finals
+            .iter()
+            .any(|&shown| shows(last_state, stretch.stop, shown))
+        {
+            continue;
+        }
+        score.covered += 1;
+        let every_build_seen = builds.iter().enumerate().all(|(index, &build)| {
+            let stop = builds.get(index + 1).copied().or(stretch.stop);
+            events
+                .iter()
+                .any(|event| shows(build, stop, event.changed_at))
+        });
+        if every_build_seen {
+            score.covered_strictly += 1;
+        }
     }
     score
 }
@@ -378,7 +428,10 @@ fn ratio(part: usize, whole: usize) -> Option<f64> {
 mod tests {
     use super::LabelKind::{Build, IgnoreEnd, IgnoreStart, Slide};
     use super::*;
-    use crate::SlideKind::New;
+    use crate::CropArea;
+    use crate::SlideKind::{Edit, New};
+    use crate::replay::{Replay, Step};
+    use crate::synth::{self, Rng};
 
     fn at(seconds: f64) -> Duration {
         Duration::from_secs_f64(seconds)
@@ -412,6 +465,10 @@ mod tests {
     /// A new slide that showed up at `shown` and got decided a settle time later.
     fn new(shown: f64) -> SlideEvent {
         event(New, shown, shown + 1.5)
+    }
+
+    fn edit(shown: f64) -> SlideEvent {
+        event(Edit, shown, shown + 1.5)
     }
 
     fn file(lines: &[&str]) -> String {
@@ -657,5 +714,91 @@ mod tests {
         // The delays went into one list: 1.5, 2 and 2 s.
         assert_eq!(total.delay(0.5, false), Some(2.0));
         assert_eq!(total.f1(), Some(0.75));
+    }
+
+    /// A slide at 0 s with builds at 3 and 6 s, then the next slide at 9 s.
+    fn slide_with_builds() -> Vec<Label> {
+        labels(&[(0.0, Slide), (3.0, Build), (6.0, Build), (9.0, Slide)])
+    }
+
+    #[test]
+    fn a_slide_with_an_edit_after_every_build_is_covered_both_ways() {
+        let events = [new(0.0), edit(3.0), edit(6.0), new(9.0)];
+        let score = score(&slide_with_builds(), &events, at(20.0));
+        assert_eq!((score.covered, score.covered_strictly), (2, 2));
+        assert!(score.extras.is_empty());
+    }
+
+    #[test]
+    fn missing_the_last_build_leaves_the_slide_uncovered() {
+        let events = [new(0.0), edit(3.0), new(9.0)];
+        let score = score(&slide_with_builds(), &events, at(20.0));
+        assert_eq!((score.covered, score.covered_strictly), (1, 1));
+    }
+
+    #[test]
+    fn missing_a_build_in_the_middle_only_fails_the_strict_count() {
+        let events = [new(0.0), edit(6.0), new(9.0)];
+        let score = score(&slide_with_builds(), &events, at(20.0));
+        assert_eq!((score.covered, score.covered_strictly), (2, 1));
+    }
+
+    #[test]
+    fn a_slide_change_taken_for_an_edit_takes_the_slide_before_away() {
+        let labels = labels(&[(0.0, Slide), (10.0, Slide)]);
+        let score = score(&labels, &[new(0.0), edit(10.0)], at(20.0));
+        assert_eq!(score.missed, [at(10.0)]);
+        // There is one picture in the result, and it shows the second slide.
+        assert_eq!(score.covered, 1);
+    }
+
+    #[test]
+    fn a_picture_from_an_ignored_part_matters_only_if_it_replaced_one() {
+        let labels = labels(&[
+            (0.0, Slide),
+            (10.0, IgnoreStart),
+            (40.0, IgnoreEnd),
+            (40.0, Slide),
+        ]);
+        let separate = score(&labels, &[new(0.0), new(20.0), new(40.0)], at(60.0));
+        assert_eq!((separate.covered, separate.ignored_decisions), (2, 1));
+        // An edit during the video swapped the first slide's picture for a frame of it.
+        let replaced = score(&labels, &[new(0.0), edit(20.0), new(40.0)], at(60.0));
+        assert_eq!(replaced.covered, 1);
+    }
+
+    #[test]
+    fn a_label_placed_a_bit_late_changes_nothing() {
+        let labels = labels(&[(0.0, Slide), (5.3, Build), (10.3, Slide)]);
+        let score = score(&labels, &[new(0.0), edit(5.0), new(10.0)], at(20.0));
+        assert_eq!(score.pairs.len(), 2);
+        assert_eq!((score.covered, score.covered_strictly), (2, 2));
+    }
+
+    #[test]
+    fn a_synthetic_lecture_scores_perfectly_against_its_own_labels() {
+        let (white, ink) = ([250, 250, 250], [30, 30, 60]);
+        let first = synth::slide(1280, 720, white, ink, 4, 7);
+        let second = synth::slide(1280, 720, white, ink, 4, 9);
+        let mut edited = second.clone();
+        edited.text_line(900, 500, 120, 26, ink, &mut Rng::new(3));
+
+        let mut replay = Replay::new();
+        for (seconds, canvas) in [(0.0, &first), (10.0, &second), (20.0, &edited)] {
+            let frame = canvas.frame();
+            let step = Step::Frame {
+                frame: &frame,
+                area: CropArea::WHOLE,
+            };
+            replay.step(at(seconds), step);
+        }
+        let (report, _) = replay.finish(at(30.0));
+        let text = file(&["0,slide,0,", "10,slide,0,", "20,build,0,a word"]);
+
+        let score = score(&parse_labels(&text).unwrap(), &report.events, report.end);
+        assert_eq!(score.pairs.len(), 2);
+        assert!(score.missed.is_empty() && score.extras.is_empty());
+        assert_eq!((score.covered, score.covered_strictly), (2, 2));
+        assert_eq!(score.delay(1.0, false), Some(1.5));
     }
 }
