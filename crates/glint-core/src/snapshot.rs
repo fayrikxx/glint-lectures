@@ -45,10 +45,11 @@ pub(crate) struct Snapshot {
     /// `last` holds a frame that no decision took yet.
     fresh: bool,
     last_blocks: Vec<Block>,
+    /// `None` before the first decision and after a resize or a new crop.
     refresh: Option<Refresh>,
 }
 
-/// While sharper frames can still replace the picture.
+/// When the picture got decided on, and until when sharper frames can replace it.
 #[derive(Debug, Clone, Copy)]
 struct Refresh {
     decided: Duration,
@@ -96,19 +97,10 @@ impl Snapshot {
     /// Whether the frame that came at `now`, with `picture` as its analysis picture, is
     /// worth measuring: sharper frames are still taken, none got measured for
     /// [`MEASURE_GAP`], and it shows the same slide without being the very same picture.
-    pub(crate) fn worth_measuring(&mut self, picture: &RgbaImage, now: Duration) -> bool {
-        let Some(refresh) = self.refresh else {
-            return false;
-        };
-        if now > refresh.until {
-            self.refresh = None;
-            return false;
-        }
-        // Capture sends a frame whenever anything in the window changes, like a video next
-        // to the shared screen, so the area itself often stays exactly the same.
-        now >= refresh.measured + MEASURE_GAP
-            && *picture != self.picture
-            && differing_blocks(&self.picture, picture) == 0
+    pub(crate) fn worth_measuring(&self, picture: &RgbaImage, now: Duration) -> bool {
+        self.refresh
+            .is_some_and(|refresh| now <= refresh.until && now >= refresh.measured + MEASURE_GAP)
+            && self.another_frame_of_slide(picture)
     }
 
     /// Measures the latest frame, which has to be kept already, and puts it in place of
@@ -133,6 +125,57 @@ impl Snapshot {
     /// Stops comparing frames with the picture: after a resize or a new crop they can't be.
     pub(crate) fn end_refresh(&mut self) {
         self.refresh = None;
+    }
+
+    /// Whether `picture`, the analysis picture of a later frame, shows the same slide
+    /// without being the very same picture.
+    fn another_frame_of_slide(&self, picture: &RgbaImage) -> bool {
+        // Capture sends a frame whenever anything in the window changes, like a video next
+        // to the shared screen, so the area itself often stays exactly the same.
+        *picture != self.picture && differing_blocks(&self.picture, picture) == 0
+    }
+}
+
+/// Looks for frames that would have replaced the picture had they come before the wait
+/// for sharper frames ended. Only `replay` runs it, to show whether the wait is long
+/// enough: the app never measures these frames.
+#[derive(Debug, Default)]
+pub(crate) struct LateSharper {
+    image: RgbaImage,
+    blocks: Vec<Block>,
+    measured: Duration,
+    /// The decision a late frame was found for already, so that each counts once.
+    found: Option<Duration>,
+}
+
+impl LateSharper {
+    /// Returns how long after the decision `frame` came, if the wait for sharper frames
+    /// ended before it and it's the first frame since then that would have replaced the
+    /// picture. `picture` is its analysis picture.
+    pub(crate) fn find(
+        &mut self,
+        snapshot: &Snapshot,
+        frame: &BgraFrame,
+        area: CropArea,
+        picture: &RgbaImage,
+        now: Duration,
+    ) -> Option<Duration> {
+        let refresh = snapshot.refresh?;
+        if now <= refresh.until
+            || self.found == Some(refresh.decided)
+            || now < self.measured + MEASURE_GAP
+            || !snapshot.another_frame_of_slide(picture)
+        {
+            return None;
+        }
+        self.measured = now;
+        store(frame, area, &mut self.image);
+        measure(&self.image, &mut self.blocks);
+        if !sharper(&snapshot.blocks, &self.blocks) {
+            return None;
+        }
+        self.found = Some(refresh.decided);
+        Some(now - refresh.decided)
     }
 }
 

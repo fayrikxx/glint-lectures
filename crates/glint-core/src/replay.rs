@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::analysis::analysis_image;
 use crate::blocks::{BLOCK_SIZE, block_columns, channel_change};
+use crate::snapshot::LateSharper;
 use crate::{Analysis, AnalysisState, BgraFrame, CropArea, RgbaImage, SlideEvent, SlideKind};
 
 /// One thing that happened in a recorded capture.
@@ -27,12 +28,15 @@ pub struct Decision {
 
 /// Runs a recorded capture through [`Analysis`] the way the analysis thread does, and
 /// keeps numbers about it: when the state changed, what got decided, the gaps between
-/// frames, and how much the picture shimmers while the analysis sees no change.
+/// frames, how much the picture shimmers while the analysis sees no change, and sharper
+/// frames that came too late to be taken.
 #[derive(Debug)]
 pub struct Replay {
     analysis: Analysis,
     changes: Vec<(Duration, AnalysisState)>,
     events: Vec<SlideEvent>,
+    late_sharper: LateSharper,
+    late_delays: Vec<Duration>,
     frames: usize,
     last_frame: Option<Duration>,
     gaps: Vec<Duration>,
@@ -52,6 +56,8 @@ impl Default for Replay {
             changes: vec![(analysis.since(), analysis.state())],
             analysis,
             events: Vec::new(),
+            late_sharper: LateSharper::default(),
+            late_delays: Vec::new(),
             frames: 0,
             last_frame: None,
             gaps: Vec::new(),
@@ -120,6 +126,7 @@ impl Replay {
             end,
             changes: self.changes,
             events: self.events,
+            late_delays: self.late_delays,
             gaps: self.gaps,
             noise: self.noise,
         };
@@ -148,6 +155,12 @@ impl Replay {
         let was_still = self.analysis.state() == AnalysisState::Still;
         self.analysis.push(frame, area, now);
         let still = self.analysis.state() == AnalysisState::Still;
+        if let Some(delay) = self
+            .analysis
+            .late_sharper(&mut self.late_sharper, frame, area, now)
+        {
+            self.late_delays.push(delay);
+        }
 
         // The analysis keeps its images to itself, so the replay makes its own copy to
         // measure. It costs a second shrink per frame, which only matters offline.
@@ -208,6 +221,7 @@ pub struct ReplayReport {
     pub changes: Vec<(Duration, AnalysisState)>,
     /// Every decision, in order.
     pub events: Vec<SlideEvent>,
+    late_delays: Vec<Duration>,
     gaps: Vec<Duration>,
     noise: [u64; 256],
 }
@@ -246,6 +260,13 @@ impl ReplayReport {
             }
         }
         delays
+    }
+
+    /// For every decision whose wait for sharper frames ended before a frame came that
+    /// would have replaced its picture, how long after the decision the first such frame
+    /// came. If these are common, the wait is too short.
+    pub fn late_sharper_delays(&self) -> &[Duration] {
+        &self.late_delays
     }
 
     /// How many times the analysis entered `state`.
@@ -301,7 +322,7 @@ impl ReplayReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth::{Rng, slide};
+    use crate::synth::{Rng, blend, slide};
 
     const WHITE: [u8; 3] = [250, 250, 250];
     const INK: [u8; 3] = [30, 30, 60];
@@ -491,6 +512,78 @@ mod tests {
 
         let (report, _) = replay.finish(at(10.0));
         assert_eq!(report.sharper_delays(), [at(2.0)]);
+        assert!(report.late_sharper_delays().is_empty());
+    }
+
+    #[test]
+    fn a_sharper_frame_after_the_window_counts_once_for_each_decision() {
+        let first = slide(640, 360, WHITE, INK, 4, 7);
+        let second = slide(640, 360, WHITE, INK, 5, 8);
+        let mut replay = Replay::new();
+        replay.step(at(0.0), frame_step(&first.blurred().frame()));
+        // Slide 1 gets decided at 1.5 s, and sharper frames can take its place until 5.5 s.
+        replay.step(at(8.0), frame_step(&first.frame()));
+        replay.step(at(9.0), frame_step(&first.frame()));
+        replay.step(at(12.0), frame_step(&second.blurred().frame()));
+        // Slide 2 gets decided at 13.5 s.
+        replay.step(at(22.0), frame_step(&second.frame()));
+
+        let (report, _) = replay.finish(at(30.0));
+        assert_eq!(report.count(SlideKind::Sharper), 0);
+        assert_eq!(report.late_sharper_delays(), [at(6.5), at(8.5)]);
+    }
+
+    #[test]
+    fn late_frames_are_measured_after_the_window_at_the_same_pace() {
+        let sharp = slide(640, 360, WHITE, INK, 4, 7);
+        let blurry = sharp.blurred();
+        let halfway = blend(&blurry, &sharp, 0.5);
+        let mut replay = Replay::new();
+        replay.step(at(0.0), frame_step(&blurry.frame()));
+        // Slide 1 gets decided at 1.5 s. This frame comes too soon after that to be
+        // measured, and the next one like it gets taken, so it isn't late.
+        replay.step(at(1.7), frame_step(&halfway.frame()));
+        replay.step(at(2.0), frame_step(&halfway.frame()));
+        // Sharper frames could come until 6.0 s. After that, frames still get measured at
+        // most twice a second.
+        replay.step(at(8.0), frame_step(&blurry.frame()));
+        replay.step(at(8.25), frame_step(&sharp.frame()));
+        replay.step(at(8.5), frame_step(&sharp.frame()));
+
+        let (report, _) = replay.finish(at(10.0));
+        assert_eq!(report.sharper_delays(), [at(0.5)]);
+        assert_eq!(report.late_sharper_delays(), [at(7.0)]);
+    }
+
+    #[test]
+    fn a_change_after_the_window_is_not_a_late_sharper_frame() {
+        let before = slide(640, 360, WHITE, INK, 4, 7);
+        // The same slide with one more line, and sharp this time.
+        let after = slide(640, 360, WHITE, INK, 5, 7);
+        let mut replay = Replay::new();
+        replay.step(at(0.0), frame_step(&before.blurred().frame()));
+        replay.step(at(8.0), frame_step(&after.frame()));
+
+        let (report, _) = replay.finish(at(20.0));
+        assert_eq!(report.events.len(), 2);
+        assert!(report.late_sharper_delays().is_empty());
+    }
+
+    #[test]
+    fn frames_during_a_pause_are_never_late() {
+        let sharp = slide(640, 360, WHITE, INK, 4, 7);
+        let blurry = sharp.blurred();
+        let mut replay = Replay::new();
+        replay.step(at(0.0), frame_step(&blend(&blurry, &sharp, 0.5).frame()));
+        // Slide 1 gets decided at 1.5 s, and the last frame before the pause is blurrier.
+        replay.step(at(8.0), frame_step(&blurry.frame()));
+        replay.step(at(9.0), Step::Pause);
+        replay.step(at(10.0), frame_step(&sharp.frame()));
+        replay.step(at(12.0), Step::Resume);
+        replay.step(at(13.0), frame_step(&sharp.frame()));
+
+        let (report, _) = replay.finish(at(20.0));
+        assert_eq!(report.late_sharper_delays(), [at(11.5)]);
     }
 
     #[test]
@@ -523,6 +616,7 @@ mod tests {
             events: vec![
                 new, edit, sharper, sharper, edit, new, edit, edit, edit, new, sharper,
             ],
+            late_delays: Vec::new(),
             gaps: Vec::new(),
             noise: [0; 256],
         };

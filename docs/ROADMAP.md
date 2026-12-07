@@ -20,7 +20,7 @@ Each stage should end with something that runs. Order matters more than dates.
 
 - [x] Analyze frames on a background thread that stays out of the way of other programs: a downscaled copy of the slide area, with stillness measured in time (a window that doesn't change sends no frames at all)
 - [x] Replay recorded captures through the detector to measure it on real lectures: missed slides, extra slides, delay
-- [ ] Count a new slide when the slide area changes enough and then stays still (~1.5 s), and keep its sharpest frame
+- [x] Count a new slide when the slide area changes enough and then stays still (~1.5 s), and keep its sharpest frame
 - [ ] Show the slides found so far as a strip of thumbnails under the preview
 - [ ] Don't count what isn't a new slide: cursor, laser pointer, captions, reactions, player controls, webcam tiles, the presenter bubble, video playing in the window
 - [ ] Bullet builds and live ink update the current slide, and going back to an earlier slide links to it instead of adding a copy

@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::blocks::{block_columns, block_count, changed_blocks};
 use crate::components::{Blocks, drop_small};
 use crate::slides::{SlideEvent, Slides};
-use crate::snapshot::Snapshot;
+use crate::snapshot::{LateSharper, Snapshot};
 use crate::{BgraFrame, CropArea, RgbaImage};
 
 /// How long the picture has to stay the same before it counts as still.
@@ -184,6 +184,23 @@ impl Analysis {
         if measuring && self.snapshot.take_if_sharper(&self.previous, now) {
             self.slides.sharper(now);
         }
+    }
+
+    /// For `replay`: if the frame just pushed came after the wait for sharper frames ended
+    /// and would have replaced the snapshot, how long after the decision it came. `late`
+    /// counts one such frame for each decision.
+    pub(crate) fn late_sharper(
+        &self,
+        late: &mut LateSharper,
+        frame: &BgraFrame,
+        area: CropArea,
+        now: Duration,
+    ) -> Option<Duration> {
+        // The analysis ignores frames during a pause, so its picture is still from before.
+        if self.state == AnalysisState::Paused {
+            return None;
+        }
+        late.find(&self.snapshot, frame, area, &self.previous, now)
     }
 
     /// Lets time pass: a changing picture becomes still once its deadline is reached, and

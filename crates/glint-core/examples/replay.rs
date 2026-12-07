@@ -431,6 +431,15 @@ fn print_report(report: &ReplayReport, dropped: usize) {
         ),
         None => println!("sharper frames: none"),
     }
+    let late = report.late_sharper_delays();
+    match late.iter().max() {
+        Some(&latest) => println!(
+            "sharper after the window: {}, up to {:.1} s after the decision",
+            plural(late.len(), "slide"),
+            seconds(latest),
+        ),
+        None => println!("sharper after the window: none"),
+    }
     for event in &report.events {
         let decided = seconds(event.at);
         let what = match event.kind {
@@ -727,6 +736,11 @@ fn write_report(
     rows.push(("sharper", sharper.len().to_string()));
     if let Some(&latest) = sharper.iter().max() {
         rows.push(("sharper_last_s", seconds(latest)));
+    }
+    let late = report.late_sharper_delays();
+    rows.push(("late_sharper", late.len().to_string()));
+    if let Some(&latest) = late.iter().max() {
+        rows.push(("late_sharper_max_s", seconds(latest)));
     }
     for (name, fraction) in [("gap_p50_s", 0.5), ("gap_p95_s", 0.95), ("gap_max_s", 1.0)] {
         if let Some(gap) = report.gap_percentile(fraction) {
