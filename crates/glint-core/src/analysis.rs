@@ -3,12 +3,15 @@ use std::time::Duration;
 
 use crate::blocks::{block_columns, block_count, changed_blocks};
 use crate::components::{Blocks, drop_small};
+use crate::slides::{SlideEvent, Slides};
 use crate::{BgraFrame, CropArea, RgbaImage};
 
 /// How long the picture has to stay the same before it counts as still.
 const SETTLE_TIME: Duration = Duration::from_millis(1500);
 /// The analysis image's long side stays at or under this, for areas twice as long and more.
 const MAX_SIDE: usize = 768;
+/// When the capture ends, a picture that hasn't changed for this long gets decided on.
+const LAST_SETTLE_TIME: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisState {
@@ -19,7 +22,8 @@ pub enum AnalysisState {
     Paused,
 }
 
-/// Watches the slide area and tells whether it is still or changing.
+/// Watches the slide area, tells whether it is still or changing, and decides when a
+/// picture that stopped changing is a new slide.
 ///
 /// Time comes from the caller, as the time since the capture started, so tests don't have
 /// to sleep. A window that doesn't change sends no frames at all, so the caller also calls
@@ -29,6 +33,8 @@ pub struct Analysis {
     state: AnalysisState,
     since: Duration,
     last_change: Duration,
+    /// When the picture last changed. Unlike `last_change`, a pause ending doesn't move it.
+    changed_at: Duration,
     /// The state a pause interrupted.
     resume_to: AnalysisState,
     /// The analysis image of the last frame and the size and area it was made from.
@@ -39,6 +45,7 @@ pub struct Analysis {
     anchor: RgbaImage,
     /// What changed in the last frame, with small spots split off.
     blocks: Blocks,
+    slides: Slides,
     scratch: RgbaImage,
 }
 
@@ -56,11 +63,13 @@ impl Default for Analysis {
             state: AnalysisState::Changing,
             since: Duration::ZERO,
             last_change: Duration::ZERO,
+            changed_at: Duration::ZERO,
             resume_to: AnalysisState::Changing,
             previous: RgbaImage::default(),
             geometry: None,
             anchor: RgbaImage::default(),
             blocks: Blocks::default(),
+            slides: Slides::default(),
             scratch: RgbaImage::default(),
         }
     }
@@ -86,7 +95,17 @@ impl Analysis {
         (self.state == AnalysisState::Changing).then(|| self.last_change + SETTLE_TIME)
     }
 
-    /// The analysis image of the last frame.
+    /// How many slides there have been so far.
+    pub fn slide_count(&self) -> u64 {
+        self.slides.count()
+    }
+
+    /// The decisions made since the last call.
+    pub fn take_events(&mut self) -> Vec<SlideEvent> {
+        self.slides.take_events()
+    }
+
+    /// The analysis image of the last frame. A decision is always about this picture.
     pub fn latest_picture(&self) -> &RgbaImage {
         &self.previous
     }
@@ -131,6 +150,7 @@ impl Analysis {
             // before, so whatever it shows has to settle again.
             self.geometry = geometry;
             self.blocks = Blocks::default();
+            self.slides.forget();
             true
         };
         if changed {
@@ -140,15 +160,35 @@ impl Analysis {
         mem::swap(&mut self.previous, &mut self.scratch);
     }
 
-    /// Lets time pass: a changing picture becomes still once its deadline is reached.
+    /// Lets time pass: a changing picture becomes still once its deadline is reached, and
+    /// then gets decided on.
     pub fn tick(&mut self, now: Duration) {
         if let Some(deadline) = self.next_deadline()
             && now >= deadline
         {
-            self.state = AnalysisState::Still;
-            self.since = deadline;
-            // Whatever is left over from a slow change shouldn't add up with later ones.
-            self.anchor.clone_from(&self.previous);
+            self.settle(deadline);
+        }
+    }
+
+    /// The capture ended at `now`. A picture that was still changing gets decided on if it
+    /// hasn't changed for half a second, or the last slide would be lost when the window
+    /// closes right after it. A video still playing, or a paused window, gives nothing.
+    pub fn finish(&mut self, now: Duration) {
+        self.tick(now);
+        if self.state == AnalysisState::Changing
+            && now.saturating_sub(self.last_change) >= LAST_SETTLE_TIME
+        {
+            self.settle(now);
+        }
+    }
+
+    fn settle(&mut self, at: Duration) {
+        self.state = AnalysisState::Still;
+        self.since = at;
+        // Whatever is left over from a slow change shouldn't add up with later ones.
+        self.anchor.clone_from(&self.previous);
+        if self.geometry.is_some() {
+            self.slides.decide(&self.previous, at, self.changed_at);
         }
     }
 
@@ -176,6 +216,7 @@ impl Analysis {
             self.since = now;
         }
         self.last_change = now;
+        self.changed_at = now;
     }
 }
 

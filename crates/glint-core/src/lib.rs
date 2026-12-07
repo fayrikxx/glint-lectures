@@ -10,6 +10,7 @@ mod frame;
 mod load;
 mod rect;
 pub mod replay;
+mod slides;
 mod slot;
 #[cfg(test)]
 mod synth;
@@ -20,4 +21,5 @@ pub use crop::CropArea;
 pub use frame::Frame;
 pub use load::Load;
 pub use rect::Rect;
+pub use slides::{SlideEvent, SlideKind};
 pub use slot::{FrameSlot, SlotWait};
