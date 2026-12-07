@@ -16,10 +16,12 @@ pub enum Step<'a> {
     Resume,
 }
 
-/// A decision the analysis made, with the picture it was about.
+/// A decision the analysis made or a sharper frame it took, with the slide's picture right
+/// after that.
 #[derive(Debug, Clone)]
 pub struct Decision {
     pub event: SlideEvent,
+    /// The slide area at full size, up to 2560 px on the long side.
     pub picture: RgbaImage,
 }
 
@@ -131,7 +133,7 @@ impl Replay {
             .into_iter()
             .map(|event| Decision {
                 event,
-                picture: self.analysis.latest_picture().clone(),
+                picture: self.analysis.snapshot().clone(),
             })
             .collect()
     }
@@ -232,6 +234,20 @@ impl ReplayReport {
             .unwrap_or(0)
     }
 
+    /// How long after its slide got decided each sharper frame came, in order. An edit
+    /// decides the slide again.
+    pub fn sharper_delays(&self) -> Vec<Duration> {
+        let mut decided = Duration::ZERO;
+        let mut delays = Vec::new();
+        for event in &self.events {
+            match event.kind {
+                SlideKind::New | SlideKind::Edit => decided = event.at,
+                SlideKind::Sharper => delays.push(event.at.saturating_sub(decided)),
+            }
+        }
+        delays
+    }
+
     /// How many times the analysis entered `state`.
     pub fn times_in(&self, state: AnalysisState) -> usize {
         self.changes.iter().filter(|(_, s)| *s == state).count()
@@ -296,6 +312,13 @@ mod tests {
 
     fn page(lines: u32) -> BgraFrame {
         slide(640, 360, WHITE, INK, lines, 7).frame()
+    }
+
+    /// The frame the way a snapshot keeps it when it needs no shrinking.
+    fn full_size(frame: &BgraFrame) -> RgbaImage {
+        let mut picture = RgbaImage::default();
+        frame.shrink_into(CropArea::WHOLE, 1, &mut picture);
+        picture
     }
 
     /// A lecture in miniature: two slide changes, a pause in between, and a slide that
@@ -436,25 +459,38 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_comes_with_the_picture_it_was_about() {
+    fn a_decision_comes_with_the_slide_at_full_size() {
         let (first, second) = (page(3), page(4));
-        let picture_of = |frame: &BgraFrame| {
-            let mut picture = RgbaImage::default();
-            analysis_image(frame, CropArea::WHOLE, &mut picture);
-            picture
-        };
         let mut replay = Replay::new();
         assert!(replay.step(at(0.0), frame_step(&first)).is_empty());
         // Slide 1 got decided at 1.5 s, before the second page came in.
         let decisions = replay.step(at(5.0), frame_step(&second));
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].event.number, 1);
-        assert_eq!(decisions[0].picture, picture_of(&first));
+        assert_eq!(decisions[0].picture, full_size(&first));
 
         let (report, decisions) = replay.finish(at(40.0));
         assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0].picture, picture_of(&second));
+        assert_eq!(decisions[0].picture, full_size(&second));
         assert_eq!(report.events.len(), 2);
+    }
+
+    #[test]
+    fn a_sharper_frame_comes_with_the_new_picture() {
+        let sharp = slide(640, 360, WHITE, INK, 4, 7);
+        let mut replay = Replay::new();
+        replay.step(at(0.0), frame_step(&sharp.blurred().frame()));
+        // Slide 1 gets decided at 1.5 s, and the sharp frame comes 2 s later.
+        let decisions = replay.step(at(3.5), frame_step(&sharp.frame()));
+        let kinds: Vec<SlideKind> = decisions
+            .iter()
+            .map(|decision| decision.event.kind)
+            .collect();
+        assert_eq!(kinds, [SlideKind::New, SlideKind::Sharper]);
+        assert_eq!(decisions[1].picture, full_size(&sharp.frame()));
+
+        let (report, _) = replay.finish(at(10.0));
+        assert_eq!(report.sharper_delays(), [at(2.0)]);
     }
 
     #[test]

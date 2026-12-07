@@ -33,7 +33,8 @@ const STRIP_EVERY_MS: u64 = 5000;
 /// - `report.csv`: the same numbers;
 /// - `score.txt`: the score, when there are labels;
 /// - `candidates.csv`: every decision in the format of `labels.csv`, as a start for labeling;
-/// - `slides\`: the picture of every decision;
+/// - `slides\`: the slide at full size after every decision, and after every sharper frame
+///   that replaced it;
 /// - `strip\`: the picture at every 5 s mark when it changed, named with when it showed up,
 ///   to look for slides the analysis missed;
 /// - with `--debug`, `debug\`: every frame that changed, with the changed blocks tinted.
@@ -421,6 +422,15 @@ fn print_report(report: &ReplayReport, dropped: usize) {
         report.count(SlideKind::Edit),
         report.longest_edit_run(),
     );
+    let sharper = report.sharper_delays();
+    match sharper.iter().max() {
+        Some(&latest) => println!(
+            "sharper frames: {}, the latest {:.1} s after its slide was decided",
+            sharper.len(),
+            seconds(latest),
+        ),
+        None => println!("sharper frames: none"),
+    }
     for event in &report.events {
         let decided = seconds(event.at);
         let what = match event.kind {
@@ -713,6 +723,11 @@ fn write_report(
         ("edits", report.count(SlideKind::Edit).to_string()),
         ("most_edits_in_a_row", report.longest_edit_run().to_string()),
     ];
+    let sharper = report.sharper_delays();
+    rows.push(("sharper", sharper.len().to_string()));
+    if let Some(&latest) = sharper.iter().max() {
+        rows.push(("sharper_last_s", seconds(latest)));
+    }
     for (name, fraction) in [("gap_p50_s", 0.5), ("gap_p95_s", 0.95), ("gap_max_s", 1.0)] {
         if let Some(gap) = report.gap_percentile(fraction) {
             rows.push((name, seconds(gap)));
