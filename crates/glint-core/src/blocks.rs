@@ -43,6 +43,11 @@ pub(crate) fn block_columns(width: u32) -> usize {
     (width as usize).div_ceil(BLOCK_SIZE)
 }
 
+/// How many blocks a `width` x `height` analysis image has.
+pub(crate) fn block_count(width: u32, height: u32) -> usize {
+    block_columns(width) * (height as usize).div_ceil(BLOCK_SIZE)
+}
+
 fn changed_pixels(before: &[u8], after: &[u8]) -> u32 {
     let before = before.as_chunks::<4>().0;
     let after = after.as_chunks::<4>().0;

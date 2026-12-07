@@ -1,6 +1,7 @@
 mod analysis;
 mod bgra;
 mod blocks;
+mod components;
 mod crop;
 /// The files a recorded capture is made of: `frames.csv` and `events.csv` next to one PNG
 /// per frame. Dev builds write them, `examples/replay.rs` reads them.

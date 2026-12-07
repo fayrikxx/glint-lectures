@@ -121,6 +121,26 @@ impl Canvas {
     }
 }
 
+/// The picture `t` of the way from `a` to `b`, as in a fade. Both have to be the same size.
+pub(crate) fn blend(a: &Canvas, b: &Canvas, t: f64) -> Canvas {
+    let pixels = a
+        .pixels
+        .iter()
+        .zip(&b.pixels)
+        .map(|(from, to)| {
+            [0, 1, 2].map(|channel| {
+                let (from, to) = (f64::from(from[channel]), f64::from(to[channel]));
+                (from + (to - from) * t).round() as u8
+            })
+        })
+        .collect();
+    Canvas {
+        width: a.width,
+        height: a.height,
+        pixels,
+    }
+}
+
 /// A slide: a title and `lines` lines of text. The same `seed` draws the same lines, so a
 /// slide with one more line is the same slide plus that line.
 pub(crate) fn slide(
