@@ -7,7 +7,7 @@ use crate::slides::{SlideEvent, Slides};
 use crate::{BgraFrame, CropArea, RgbaImage};
 
 /// How long the picture has to stay the same before it counts as still.
-const SETTLE_TIME: Duration = Duration::from_millis(1500);
+pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(1500);
 /// The analysis image's long side stays at or under this, for areas twice as long and more.
 const MAX_SIDE: usize = 768;
 /// When the capture ends, a picture that hasn't changed for this long gets decided on.
