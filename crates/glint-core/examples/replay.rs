@@ -6,8 +6,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use glint_core::dump_format::{self, Event, FrameRow};
-use glint_core::replay::{Replay, ReplayReport, Step};
-use glint_core::{AnalysisState, BgraFrame, RgbaImage};
+use glint_core::replay::{Decision, Replay, ReplayReport, Step};
+use glint_core::{AnalysisState, BgraFrame, RgbaImage, SlideKind};
+
+/// The strip gets a picture every this many milliseconds of the recording.
+const STRIP_EVERY_MS: u64 = 5000;
 
 /// Runs a capture recorded with `GLINT_DUMP_DIR` through the same analysis the app uses
 /// and prints numbers about it, nothing that was on screen. Every frame gets shrunk
@@ -15,8 +18,12 @@ use glint_core::{AnalysisState, BgraFrame, RgbaImage};
 ///
 /// `cargo run -p glint-core --example replay --release -- <recording> [--debug]`
 ///
-/// The numbers also go to `_out\report.csv` in the recording. `--debug` saves the analysis
-/// picture of every frame that changed into `_out\debug`, with the changed blocks tinted.
+/// It also writes into `_out` in the recording:
+/// - `report.csv`: the same numbers;
+/// - `candidates.csv`: every decision in the format of `labels.csv`, as a start for labeling;
+/// - `slides\`: the picture of every decision;
+/// - `strip\`: the picture every 5 s, to look for slides the analysis missed;
+/// - with `--debug`, `debug\`: every frame that changed, with the changed blocks tinted.
 fn main() -> ExitCode {
     let mut recording = None;
     let mut debug = false;
@@ -45,52 +52,149 @@ fn run(recording: &Path, debug: bool) -> Result<(), String> {
     let events = dump_format::parse_events(&read(&recording.join("events.csv"))?)
         .map_err(|err| format!("events.csv, {err}"))?;
     let out = recording.join("_out");
-    let debug_out = out.join("debug");
-    let made = if debug { &debug_out } else { &out };
-    fs::create_dir_all(made).map_err(|err| format!("{}: {err}", made.display()))?;
+    for dir in ["slides", "strip"]
+        .into_iter()
+        .chain(debug.then_some("debug"))
+    {
+        let dir = out.join(dir);
+        fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    }
+    // Recordings made before the end row existed end with their last frame or event.
+    let last_ms = frames
+        .iter()
+        .map(|row| row.ms)
+        .chain(events.iter().map(|event| event.ms));
+    let end_ms = events
+        .iter()
+        .find(|event| event.event == Event::End)
+        .map(|event| event.ms)
+        .unwrap_or_else(|| last_ms.max().unwrap_or(0));
 
     let mut replay = Replay::new();
+    let mut decided = Decided::new(out.join("slides"));
+    let mut strip = Strip::new(out.join("strip"));
     let mut events = events.into_iter().peekable();
     let mut dropped = 0;
-    let mut end = Duration::ZERO;
+    let mut now_ms = 0;
     for row in &frames {
         // The analysis thread pauses or resumes before it looks at a frame that came at
         // the same time, so events go first.
         while let Some(event) = events.next_if(|event| event.ms <= row.ms) {
-            replay.step(Duration::from_millis(event.ms), step_for(event.event));
+            if let Some(step) = step_for(event.event) {
+                decided.save(&replay.step(Duration::from_millis(event.ms), step))?;
+            }
         }
-        end = Duration::from_millis(row.ms);
+        strip.catch_up(row.ms, replay.latest_picture())?;
+        now_ms = row.ms;
         if !row.saved {
             dropped += 1;
             continue;
         }
         let frame = load(recording, row)?;
         let area = row.area;
-        replay.step(
-            end,
-            Step::Frame {
-                frame: &frame,
-                area,
-            },
-        );
-        if debug && let Some(image) = replay.changed_blocks_image() {
-            save_png(&debug_out.join(row.image_name()), &image)?;
+        let step = Step::Frame {
+            frame: &frame,
+            area,
+        };
+        decided.save(&replay.step(Duration::from_millis(row.ms), step))?;
+        if debug && let Some(image) = replay.debug_image() {
+            save_png(&out.join("debug").join(row.image_name()), &image)?;
         }
     }
     for event in events {
-        end = end.max(Duration::from_millis(event.ms));
-        replay.step(Duration::from_millis(event.ms), step_for(event.event));
+        now_ms = now_ms.max(event.ms);
+        if let Some(step) = step_for(event.event) {
+            decided.save(&replay.step(Duration::from_millis(event.ms), step))?;
+        }
     }
 
-    let report = replay.finish(end);
+    let (report, last) = replay.finish(Duration::from_millis(end_ms.max(now_ms)));
+    decided.save(&last)?;
+    fs::write(out.join("candidates.csv"), &decided.candidates)
+        .map_err(|err| format!("candidates.csv: {err}"))?;
     print_report(&report, dropped);
     write_report(&out.join("report.csv"), &report, dropped)
 }
 
-fn step_for(event: Event) -> Step<'static> {
+fn step_for(event: Event) -> Option<Step<'static>> {
     match event {
-        Event::Pause => Step::Pause,
-        Event::Resume => Step::Resume,
+        Event::Pause => Some(Step::Pause),
+        Event::Resume => Some(Step::Resume),
+        Event::End => None,
+    }
+}
+
+/// Saves the picture of every decision and collects them as `candidates.csv`: the same
+/// format as `labels.csv`, timed when the slide showed up, which is what labels mark.
+struct Decided {
+    dir: PathBuf,
+    count: usize,
+    candidates: String,
+}
+
+impl Decided {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            count: 0,
+            candidates: "time_s,kind,edge,note\n".to_string(),
+        }
+    }
+
+    fn save(&mut self, decisions: &[Decision]) -> Result<(), String> {
+        for decision in decisions {
+            let event = decision.event;
+            self.count += 1;
+            let (name, label) = match event.kind {
+                SlideKind::New => ("new", "slide"),
+                SlideKind::Edit => ("edit", "build"),
+            };
+            let seconds = event.changed_at.as_secs_f64();
+            let file = format!("{:04}-{name}-{seconds:.1}s.png", self.count);
+            save_png(&self.dir.join(file), &decision.picture)?;
+            let resize = if event.after_geometry_change {
+                " after resize"
+            } else {
+                ""
+            };
+            self.candidates.push_str(&format!(
+                "{seconds:.2},{label},0,{} blocks{resize}\n",
+                event.blocks
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Saves the latest picture at every mark of the recording's time, but only when it
+/// changed, so slides the analysis missed can be found by looking through them.
+struct Strip {
+    dir: PathBuf,
+    next_ms: u64,
+    last: Option<RgbaImage>,
+}
+
+impl Strip {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            next_ms: STRIP_EVERY_MS,
+            last: None,
+        }
+    }
+
+    /// Saves the marks up to `now_ms`. `picture` is the last frame before now, which is
+    /// also the last one at or before each of those marks.
+    fn catch_up(&mut self, now_ms: u64, picture: &RgbaImage) -> Result<(), String> {
+        while self.next_ms <= now_ms {
+            if picture.width > 0 && self.last.as_ref() != Some(picture) {
+                let file = format!("{:05}s.png", self.next_ms / 1000);
+                save_png(&self.dir.join(file), picture)?;
+                self.last = Some(picture.clone());
+            }
+            self.next_ms += STRIP_EVERY_MS;
+        }
+        Ok(())
     }
 }
 
@@ -164,6 +268,24 @@ fn print_report(report: &ReplayReport, dropped: usize) {
         seconds(report.time_in(AnalysisState::Still)),
         seconds(report.time_in(AnalysisState::Paused)),
     );
+    println!(
+        "slides: {}, edits: {}, most edits in a row: {}",
+        report.count(SlideKind::New),
+        report.count(SlideKind::Edit),
+        report.longest_edit_run(),
+    );
+    for event in &report.events {
+        let kind = match event.kind {
+            SlideKind::New => "new",
+            SlideKind::Edit => "edit",
+        };
+        println!(
+            "  {:8.1} s  slide {:3}  {kind}, decided at {:.1} s",
+            seconds(event.changed_at),
+            event.number,
+            seconds(event.at),
+        );
+    }
     match (
         report.noise_percentile(0.5),
         report.noise_percentile(0.99),
@@ -194,6 +316,9 @@ fn write_report(path: &Path, report: &ReplayReport, dropped: usize) -> Result<()
         ),
         ("still_s", seconds(report.time_in(AnalysisState::Still))),
         ("paused_s", seconds(report.time_in(AnalysisState::Paused))),
+        ("slides", report.count(SlideKind::New).to_string()),
+        ("edits", report.count(SlideKind::Edit).to_string()),
+        ("most_edits_in_a_row", report.longest_edit_run().to_string()),
     ];
     for (name, fraction) in [("gap_p50_s", 0.5), ("gap_p95_s", 0.95), ("gap_max_s", 1.0)] {
         if let Some(gap) = report.gap_percentile(fraction) {
