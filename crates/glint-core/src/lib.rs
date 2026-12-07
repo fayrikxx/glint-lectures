@@ -6,6 +6,9 @@ mod crop;
 /// The files a recorded capture is made of: `frames.csv` and `events.csv` next to one PNG
 /// per frame. Dev builds write them, `examples/replay.rs` reads them.
 pub mod dump_format;
+/// Scores a replayed recording against slide changes marked by hand in `labels.csv`:
+/// missed slides, extra ones, how long decisions took, and how much of each slide was kept.
+pub mod eval;
 mod frame;
 mod load;
 mod rect;
