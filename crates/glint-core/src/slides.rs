@@ -44,16 +44,22 @@ pub(crate) struct Slides {
 
 impl Slides {
     /// Decides what `candidate`, a picture that stopped changing, is: nothing new, an edit
-    /// of the current slide, or a new slide.
-    pub(crate) fn decide(&mut self, candidate: &RgbaImage, at: Duration, changed_at: Duration) {
+    /// of the current slide, or a new slide. Returns whether the current slide's picture is
+    /// now the candidate, which an edit that went away again also makes it.
+    pub(crate) fn decide(
+        &mut self,
+        candidate: &RgbaImage,
+        at: Duration,
+        changed_at: Duration,
+    ) -> bool {
         let Some(picture) = &self.picture else {
             let blocks = block_count(candidate.width, candidate.height);
             self.new_slide(candidate, at, changed_at, blocks);
-            return;
+            return true;
         };
         let blocks = differing_blocks(picture, candidate);
         if blocks == 0 {
-            return;
+            return false;
         }
         if self
             .before_edit
@@ -61,7 +67,7 @@ impl Slides {
             .is_some_and(|before| differing_blocks(before, candidate) == 0)
         {
             self.picture = self.before_edit.take();
-            return;
+            return true;
         }
         if blocks >= new_slide_floor(candidate) {
             self.new_slide(candidate, at, changed_at, blocks);
@@ -76,6 +82,7 @@ impl Slides {
                 blocks,
             });
         }
+        true
     }
 
     /// Forgets the current slide's picture. After a resize or a new crop the next picture

@@ -15,6 +15,7 @@ mod rect;
 pub mod replay;
 mod slides;
 mod slot;
+mod snapshot;
 #[cfg(test)]
 mod synth;
 

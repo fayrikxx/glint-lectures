@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::blocks::{block_columns, block_count, changed_blocks};
 use crate::components::{Blocks, drop_small};
 use crate::slides::{SlideEvent, Slides};
+use crate::snapshot::Snapshot;
 use crate::{BgraFrame, CropArea, RgbaImage};
 
 /// How long the picture has to stay the same before it counts as still.
@@ -46,6 +47,7 @@ pub struct Analysis {
     /// What changed in the last frame, with small spots split off.
     blocks: Blocks,
     slides: Slides,
+    snapshot: Snapshot,
     scratch: RgbaImage,
 }
 
@@ -70,6 +72,7 @@ impl Default for Analysis {
             anchor: RgbaImage::default(),
             blocks: Blocks::default(),
             slides: Slides::default(),
+            snapshot: Snapshot::default(),
             scratch: RgbaImage::default(),
         }
     }
@@ -108,6 +111,12 @@ impl Analysis {
     /// The analysis image of the last frame. A decision is always about this picture.
     pub fn latest_picture(&self) -> &RgbaImage {
         &self.previous
+    }
+
+    /// The current slide at full size: its area at up to 2560 px on the long side, RGBA.
+    /// Empty until the first slide.
+    pub fn snapshot(&self) -> &RgbaImage {
+        self.snapshot.image()
     }
 
     /// When the picture last changed. For a still picture that is when it showed up.
@@ -163,6 +172,9 @@ impl Analysis {
             self.anchor.clone_from(&self.scratch);
         }
         mem::swap(&mut self.previous, &mut self.scratch);
+        if self.state == AnalysisState::Changing {
+            self.snapshot.keep(frame, area);
+        }
     }
 
     /// Lets time pass: a changing picture becomes still once its deadline is reached, and
@@ -192,8 +204,8 @@ impl Analysis {
         self.since = at;
         // Whatever is left over from a slow change shouldn't add up with later ones.
         self.anchor.clone_from(&self.previous);
-        if self.geometry.is_some() {
-            self.slides.decide(&self.previous, at, self.changed_at);
+        if self.geometry.is_some() && self.slides.decide(&self.previous, at, self.changed_at) {
+            self.snapshot.accept();
         }
     }
 
