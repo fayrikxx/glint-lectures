@@ -18,7 +18,7 @@ const STRIP_EVERY_MS: u64 = 5000;
 ///
 /// `cargo run -p glint-core --example replay --release -- <recording> [--debug]`
 ///
-/// It also writes into `_out` in the recording:
+/// It also writes into `_out` in the recording, in place of what an earlier run wrote:
 /// - `report.csv`: the same numbers;
 /// - `candidates.csv`: every decision in the format of `labels.csv`, as a start for labeling;
 /// - `slides\`: the picture of every decision;
@@ -53,6 +53,13 @@ fn run(recording: &Path, debug: bool) -> Result<(), String> {
     let events = dump_format::parse_events(&read(&recording.join("events.csv"))?)
         .map_err(|err| format!("events.csv, {err}"))?;
     let out = recording.join("_out");
+    for dir in ["slides", "strip", "debug"] {
+        // Pictures left from an earlier run would mix with this one's.
+        let dir = out.join(dir);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+        }
+    }
     for dir in ["slides", "strip"]
         .into_iter()
         .chain(debug.then_some("debug"))
