@@ -11,21 +11,28 @@ pub enum SlideKind {
     New,
     /// The same slide with something added or changed, like a word or a line of ink.
     Edit,
+    /// The same slide in a sharper frame, which replaced its picture. A screen share often
+    /// comes in blurry and sharpens over the next few seconds.
+    Sharper,
 }
 
-/// What a picture that stopped changing turned out to be.
+/// What a picture that stopped changing turned out to be, or a sharper frame of the
+/// current slide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlideEvent {
-    /// When the picture counted as still, or when the capture ended.
+    /// When the picture counted as still, or when the capture ended. For a sharper frame,
+    /// when that frame came.
     pub at: Duration,
-    /// When the picture last changed before that, which is when the slide showed up.
+    /// When the picture last changed before that, which is when the slide showed up. For a
+    /// sharper frame, the same as `at`.
     pub changed_at: Duration,
-    /// The slide's number, counting from 1. An edit keeps the number of its slide.
+    /// The slide's number, counting from 1. Edits and sharper frames keep the number of
+    /// their slide.
     pub number: u64,
     pub kind: SlideKind,
     /// The window size or crop changed since the slide before, so this may be a copy of it.
     pub after_geometry_change: bool,
-    /// How many blocks differed from the slide before.
+    /// How many blocks differed from the slide before. Zero for a sharper frame.
     pub blocks: usize,
 }
 
@@ -94,6 +101,18 @@ impl Slides {
         self.before_edit = None;
     }
 
+    /// Notes that a sharper frame of the current slide came at `at`.
+    pub(crate) fn sharper(&mut self, at: Duration) {
+        self.events.push(SlideEvent {
+            at,
+            changed_at: at,
+            number: self.count,
+            kind: SlideKind::Sharper,
+            after_geometry_change: false,
+            blocks: 0,
+        });
+    }
+
     pub(crate) fn count(&self) -> u64 {
         self.count
     }
@@ -124,7 +143,7 @@ impl Slides {
 }
 
 /// How many blocks show different content, small spots aside.
-fn differing_blocks(before: &RgbaImage, after: &RgbaImage) -> usize {
+pub(crate) fn differing_blocks(before: &RgbaImage, after: &RgbaImage) -> usize {
     if (before.width, before.height) != (after.width, after.height) {
         return block_count(after.width, after.height);
     }
@@ -141,7 +160,7 @@ fn new_slide_floor(picture: &RgbaImage) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::SlideKind::{Edit, New};
+    use super::SlideKind::{Edit, New, Sharper};
     use super::*;
     use crate::analysis::analysis_image;
     use crate::synth::{Canvas, Rng, blend, slide, slide_in};
@@ -300,7 +319,16 @@ mod tests {
             );
         }
         analysis.tick(at(30.0));
-        assert_eq!(story(&mut analysis), [(at(11.5), 2, New)]);
+        assert_eq!(
+            story(&mut analysis),
+            [
+                (at(11.5), 2, New),
+                (at(12.0), 2, Sharper),
+                (at(14.0), 2, Sharper),
+                (at(16.0), 2, Sharper),
+                (at(18.0), 2, Sharper),
+            ]
+        );
     }
 
     #[test]

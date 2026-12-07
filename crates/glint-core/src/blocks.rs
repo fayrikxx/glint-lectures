@@ -9,7 +9,7 @@ const PIXEL_NOISE: u8 = 12;
 const CHANGED_PIXELS: u32 = 8;
 /// For new content, a block's average color also has to move by more than this on some
 /// channel.
-const MEAN_SHIFT: u32 = 6;
+pub(crate) const MEAN_SHIFT: u32 = 6;
 
 /// Which blocks differ between two analysis images of the same size, row by row, with
 /// [`block_columns`] blocks to a row.

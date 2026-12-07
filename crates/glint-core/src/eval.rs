@@ -238,10 +238,17 @@ impl Score {
 /// after its last build. Each new slide starts a picture and each edit replaces the latest
 /// one, so an edit that came with the next slide takes this slide's picture away. Strictly
 /// covered also needs a picture after every build, before the next one.
+///
+/// Sharper frames are left out. They show the same slide as the decision before them, and
+/// one that came in the last moments before the next slide would count for that one.
 pub fn score(labels: &[Label], events: &[SlideEvent], end: Duration) -> Score {
     let mut labels = labels.to_vec();
     labels.sort_by_key(|label| label.time);
-    let mut events = events.to_vec();
+    let mut events: Vec<SlideEvent> = events
+        .iter()
+        .filter(|event| event.kind != SlideKind::Sharper)
+        .copied()
+        .collect();
     events.sort_by_key(|event| event.at);
 
     let ignored = ignored_parts(&labels);
@@ -429,7 +436,7 @@ mod tests {
     use super::LabelKind::{Build, IgnoreEnd, IgnoreStart, Slide};
     use super::*;
     use crate::CropArea;
-    use crate::SlideKind::{Edit, New};
+    use crate::SlideKind::{Edit, New, Sharper};
     use crate::replay::{Replay, Step};
     use crate::synth::{self, Rng};
 
@@ -741,6 +748,18 @@ mod tests {
         let events = [new(0.0), edit(6.0), new(9.0)];
         let score = score(&slide_with_builds(), &events, at(20.0));
         assert_eq!((score.covered, score.covered_strictly), (2, 1));
+    }
+
+    #[test]
+    fn sharper_frames_count_for_nothing() {
+        // Neither the build at 6 s nor the second slide got a decision. Taken for pictures,
+        // the sharper frames would cover both.
+        let sharper = |seconds| event(Sharper, seconds, seconds);
+        let events = [new(0.0), edit(3.0), sharper(6.5), sharper(8.7)];
+        let score = score(&slide_with_builds(), &events, at(20.0));
+        assert_eq!(score.missed, [at(9.0)]);
+        assert!(score.extras.is_empty());
+        assert_eq!((score.covered, score.covered_strictly), (0, 0));
     }
 
     #[test]

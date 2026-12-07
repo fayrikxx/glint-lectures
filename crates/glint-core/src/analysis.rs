@@ -103,7 +103,7 @@ impl Analysis {
         self.slides.count()
     }
 
-    /// The decisions made since the last call.
+    /// The decisions made since the last call, and the sharper frames that came.
     pub fn take_events(&mut self) -> Vec<SlideEvent> {
         self.slides.take_events()
     }
@@ -137,6 +137,10 @@ impl Analysis {
     /// before, or when enough of it differs from the anchor. Frames that come in while
     /// paused are ignored, so the first one after the pause is compared with the pictures
     /// from before it.
+    ///
+    /// For a few seconds after a decision, a sharper frame of the same slide takes the
+    /// place of the [`snapshot`](Self::snapshot) and gives a
+    /// [`SlideKind::Sharper`](crate::SlideKind::Sharper) event.
     pub fn push(&mut self, frame: &BgraFrame, area: CropArea, now: Duration) {
         self.tick(now);
         if self.state == AnalysisState::Paused {
@@ -165,6 +169,7 @@ impl Analysis {
             self.geometry = geometry;
             self.blocks = Blocks::default();
             self.slides.forget();
+            self.snapshot.end_refresh();
             true
         };
         if changed {
@@ -172,8 +177,12 @@ impl Analysis {
             self.anchor.clone_from(&self.scratch);
         }
         mem::swap(&mut self.previous, &mut self.scratch);
-        if self.state == AnalysisState::Changing {
+        let measuring = self.snapshot.worth_measuring(&self.previous, now);
+        if self.state == AnalysisState::Changing || measuring {
             self.snapshot.keep(frame, area);
+        }
+        if measuring && self.snapshot.take_if_sharper(&self.previous, now) {
+            self.slides.sharper(now);
         }
     }
 
@@ -205,7 +214,7 @@ impl Analysis {
         // Whatever is left over from a slow change shouldn't add up with later ones.
         self.anchor.clone_from(&self.previous);
         if self.geometry.is_some() && self.slides.decide(&self.previous, at, self.changed_at) {
-            self.snapshot.accept();
+            self.snapshot.accept(&self.previous, at);
         }
     }
 

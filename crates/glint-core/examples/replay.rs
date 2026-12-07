@@ -277,12 +277,17 @@ impl Decided {
             let event = decision.event;
             self.count += 1;
             let (name, label) = match event.kind {
-                SlideKind::New => ("new", "slide"),
-                SlideKind::Edit => ("edit", "build"),
+                SlideKind::New => ("new", Some("slide")),
+                SlideKind::Edit => ("edit", Some("build")),
+                // Still the same slide, so there's nothing new to label.
+                SlideKind::Sharper => ("sharper", None),
             };
             let seconds = event.changed_at.as_secs_f64();
             let file = format!("{:04}-{name}-{seconds:.1}s.png", self.count);
             save_png(&self.dir.join(file), &decision.picture)?;
+            let Some(label) = label else {
+                continue;
+            };
             let resize = if event.after_geometry_change {
                 " after resize"
             } else {
@@ -417,15 +422,16 @@ fn print_report(report: &ReplayReport, dropped: usize) {
         report.longest_edit_run(),
     );
     for event in &report.events {
-        let kind = match event.kind {
-            SlideKind::New => "new",
-            SlideKind::Edit => "edit",
+        let decided = seconds(event.at);
+        let what = match event.kind {
+            SlideKind::New => format!("new, decided at {decided:.1} s"),
+            SlideKind::Edit => format!("edit, decided at {decided:.1} s"),
+            SlideKind::Sharper => "sharper frame".to_string(),
         };
         println!(
-            "  {:8.1} s  slide {:3}  {kind}, decided at {:.1} s",
+            "  {:8.1} s  slide {:3}  {what}",
             seconds(event.changed_at),
             event.number,
-            seconds(event.at),
         );
     }
     match (

@@ -223,7 +223,11 @@ impl ReplayReport {
     pub fn longest_edit_run(&self) -> usize {
         self.events
             .split(|event| event.kind == SlideKind::New)
-            .map(<[SlideEvent]>::len)
+            .map(|run| {
+                run.iter()
+                    .filter(|event| event.kind == SlideKind::Edit)
+                    .count()
+            })
             .max()
             .unwrap_or(0)
     }
@@ -475,15 +479,19 @@ mod tests {
             blocks: 3,
         };
         let (new, edit) = (event(SlideKind::New), event(SlideKind::Edit));
+        let sharper = event(SlideKind::Sharper);
         let report = ReplayReport {
             frames: 0,
             end: Duration::ZERO,
             changes: Vec::new(),
-            events: vec![new, edit, edit, new, edit, edit, edit, new],
+            events: vec![
+                new, edit, sharper, sharper, edit, new, edit, edit, edit, new, sharper,
+            ],
             gaps: Vec::new(),
             noise: [0; 256],
         };
         assert_eq!(report.count(SlideKind::Edit), 5);
+        // Sharper frames between edits don't make the run longer.
         assert_eq!(report.longest_edit_run(), 3);
     }
 }
