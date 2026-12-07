@@ -119,24 +119,40 @@ fn parse_lines<T>(
     header: &str,
     parse: fn(&str) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
+    let rows = parse_numbered(text, header, parse)?;
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
+}
+
+/// Reads a CSV file with its header, row by row, keeping the number of the line each row
+/// came from. Empty lines are skipped.
+pub(crate) fn parse_numbered<T>(
+    text: &str,
+    header: &str,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<Vec<(usize, T)>, String> {
     let mut lines = text.lines().enumerate();
     if lines.next().map(|(_, first)| first.trim()) != Some(header) {
         return Err(format!("line 1: expected the header {header:?}"));
     }
     lines
         .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(index, line)| parse(line).map_err(|err| format!("line {}: {err}", index + 1)))
+        .map(|(index, line)| {
+            let number = index + 1;
+            parse(line)
+                .map(|row| (number, row))
+                .map_err(|err| format!("line {number}: {err}"))
+        })
         .collect()
 }
 
-fn number<T: FromStr>(field: &str) -> Result<T, String> {
+pub(crate) fn number<T: FromStr>(field: &str) -> Result<T, String> {
     field
         .trim()
         .parse()
         .map_err(|_| format!("{field:?} isn't a number"))
 }
 
-fn flag(field: &str) -> Result<bool, String> {
+pub(crate) fn flag(field: &str) -> Result<bool, String> {
     match field.trim() {
         "1" => Ok(true),
         "0" => Ok(false),
