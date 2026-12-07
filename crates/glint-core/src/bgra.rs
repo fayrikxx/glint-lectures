@@ -112,6 +112,26 @@ impl BgraFrame {
         out.width = out_width as u32;
         out.height = out_height as u32;
         out.pixels.clear();
+        if factor == 1 {
+            // A plain copy. Summing columns for it would take several times longer.
+            if width == 0 {
+                return;
+            }
+            out.pixels.resize(width * rows.len() * 4, 0);
+            for (y, out_row) in rows.zip(out.pixels.chunks_exact_mut(width * 4)) {
+                let start = y * row_len + columns.start * 4;
+                let row = &self.pixels[start..start + width * 4];
+                for (to, from) in out_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<4>().0)
+                {
+                    *to = [from[2], from[1], from[0], 255];
+                }
+            }
+            return;
+        }
         out.pixels.reserve(out_width * out_height * 4);
 
         // Each row of a band of blocks is first added byte by byte into column sums. That
@@ -322,6 +342,33 @@ mod tests {
     }
 
     #[test]
+    fn shrink_into_by_one_copies_the_area() {
+        let frame = numbered(5, 4);
+        let area = CropArea::new(0.2, 0.25, 0.8, 1.0).unwrap();
+        let mut image = RgbaImage::default();
+        frame.shrink_into(area, 1, &mut image);
+        let cropped = frame.crop(area);
+        assert_eq!(
+            (image.width, image.height),
+            (cropped.width(), cropped.height())
+        );
+        let rgba: Vec<u8> = cropped
+            .pixels()
+            .chunks(4)
+            .flat_map(|px| [px[2], px[1], px[0], 255])
+            .collect();
+        assert_eq!(image.pixels, rgba);
+
+        // Alpha comes out opaque here too.
+        bgra(2, 1, &[[10, 20, 30, 0], [40, 50, 60, 128]]).shrink_into(
+            CropArea::WHOLE,
+            1,
+            &mut image,
+        );
+        assert_eq!(image.pixels, [30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
     fn shrink_into_reuses_the_image_for_a_new_size() {
         let mut image = RgbaImage::default();
         numbered(8, 8).shrink_into(CropArea::WHOLE, 2, &mut image);
@@ -341,10 +388,14 @@ mod tests {
         numbered(100, 100).shrink_into(one_pixel, 2, &mut image);
         assert_eq!((image.width, image.height), (1, 1));
 
-        BgraFrame::new(0, 0, Vec::new())
-            .unwrap()
-            .shrink_into(CropArea::WHOLE, 2, &mut image);
-        assert!(image.pixels.is_empty());
+        for factor in [1, 2] {
+            BgraFrame::new(0, 0, Vec::new()).unwrap().shrink_into(
+                CropArea::WHOLE,
+                factor,
+                &mut image,
+            );
+            assert!(image.pixels.is_empty());
+        }
 
         // A factor of 0 is treated as 1 instead of dividing by zero.
         numbered(2, 2).shrink_into(CropArea::WHOLE, 0, &mut image);
