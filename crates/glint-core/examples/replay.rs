@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -23,6 +24,11 @@ const STRIP_EVERY_MS: u64 = 5000;
 /// missed slides, extra ones, delay and coverage. Its format is described on
 /// `glint_core::eval::parse_labels`.
 ///
+/// Given a folder of recordings, it replays them one by one and prints a table with a row
+/// for each, then sums for every app with two or more labeled recordings and for all of
+/// them. The app is the letters a folder name starts with: `zoom-1` and `zoom-2` are both
+/// `zoom`.
+///
 /// It also writes into `_out` in the recording, in place of what an earlier run wrote:
 /// - `report.csv`: the same numbers;
 /// - `score.txt`: the score, when there are labels;
@@ -32,19 +38,22 @@ const STRIP_EVERY_MS: u64 = 5000;
 ///   to look for slides the analysis missed;
 /// - with `--debug`, `debug\`: every frame that changed, with the changed blocks tinted.
 fn main() -> ExitCode {
-    let mut recording = None;
+    let mut path = None;
     let mut debug = false;
     for arg in env::args().skip(1) {
         match arg.as_str() {
             "--debug" => debug = true,
-            _ => recording = Some(PathBuf::from(arg)),
+            _ => path = Some(PathBuf::from(arg)),
         }
     }
-    let Some(recording) = recording else {
-        eprintln!("usage: replay <recording folder> [--debug]");
+    let Some(path) = path else {
+        eprintln!("usage: replay <recording or folder of recordings> [--debug]");
         return ExitCode::FAILURE;
     };
-    match run(&recording, debug) {
+    if !path.join("frames.csv").is_file() {
+        return replay_all(&path, debug);
+    }
+    match run(&path, debug) {
         Ok(replayed) => {
             print_report(&replayed.report, replayed.dropped);
             if let Some(score) = &replayed.score {
@@ -57,6 +66,64 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Replays the recordings in `folder` in the order of their names and sums them up.
+/// One that fails is skipped, and the others still run.
+fn replay_all(folder: &Path, debug: bool) -> ExitCode {
+    let recordings = match recordings_in(folder) {
+        Ok(recordings) => recordings,
+        Err(err) => {
+            eprintln!("replay failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut done = Vec::new();
+    for (name, recording) in &recordings {
+        match run(recording, debug) {
+            Ok(replayed) => {
+                println!(
+                    "{name}: {} frames, {}, {}",
+                    replayed.report.frames,
+                    plural(replayed.report.count(SlideKind::New), "slide"),
+                    plural(replayed.report.count(SlideKind::Edit), "edit"),
+                );
+                done.push((name.clone(), replayed));
+            }
+            Err(err) => eprintln!("{name}: replay failed: {err}"),
+        }
+    }
+    if !done.is_empty() {
+        println!();
+        print_summary(&done);
+    }
+    let failed = recordings.len() - done.len();
+    if failed > 0 {
+        eprintln!("{failed} of {} recordings failed", recordings.len());
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// The folders in `folder` that hold a recording, with their names, sorted by name.
+fn recordings_in(folder: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let fail = |err: io::Error| format!("{}: {err}", folder.display());
+    let mut recordings = Vec::new();
+    for entry in fs::read_dir(folder).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        let path = entry.path();
+        if path.join("frames.csv").is_file() {
+            recordings.push((entry.file_name().to_string_lossy().into_owned(), path));
+        }
+    }
+    if recordings.is_empty() {
+        return Err(format!(
+            "{} has no frames.csv, and none of the folders in it has one",
+            folder.display()
+        ));
+    }
+    recordings.sort();
+    Ok(recordings)
 }
 
 /// What replaying one recording gave.
@@ -480,6 +547,119 @@ fn score_text(score: &Score) -> String {
         ));
     }
     lines.join("\n") + "\n"
+}
+
+/// Prints a row per recording, then sums for every app with two or more labeled
+/// recordings and for all labeled ones, with how many recordings went into each.
+fn print_summary(done: &[(String, Replayed)]) {
+    let header = [
+        "recording",
+        "length",
+        "labels",
+        "paired",
+        "missed",
+        "extra/h",
+        "soft",
+        "strict",
+        "F1",
+        "delay p50",
+        "p95",
+    ];
+    let mut rows = vec![header.map(String::from).to_vec()];
+    let mut apps: BTreeMap<String, Vec<(Duration, &Score)>> = BTreeMap::new();
+    let mut labeled = Vec::new();
+    for (name, replayed) in done {
+        let length = replayed.report.end;
+        let Some(score) = &replayed.score else {
+            rows.push(vec![name.clone(), minutes(length), "no labels".to_string()]);
+            continue;
+        };
+        rows.push(score_row(name.clone(), length, score));
+        labeled.push((length, score));
+        if let Some(app) = app_name(name) {
+            apps.entry(app).or_default().push((length, score));
+        }
+    }
+    for (name, group) in apps.into_iter().chain([("all".to_string(), labeled)]) {
+        if group.len() < 2 {
+            continue;
+        }
+        let mut sum = Score::default();
+        for (_, score) in &group {
+            sum.add(score);
+        }
+        let length = group.iter().map(|(length, _)| *length).sum();
+        rows.push(score_row(format!("{name} ({})", group.len()), length, &sum));
+    }
+    print_table(&rows);
+}
+
+fn score_row(name: String, length: Duration, score: &Score) -> Vec<String> {
+    let seconds =
+        |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:.1} s"));
+    vec![
+        name,
+        minutes(length),
+        score.labels().to_string(),
+        score.pairs.len().to_string(),
+        score.missed.len().to_string(),
+        score
+            .extras_per_hour()
+            .map_or("-".to_string(), |rate| format!("{rate:.1}")),
+        percent(score.covered, score.slides),
+        percent(score.covered_strictly, score.slides),
+        share(score.f1()),
+        seconds(score.delay(0.5, false)),
+        seconds(score.delay(0.95, false)),
+    ]
+}
+
+/// Prints rows in columns, the first one aligned left and the rest right. A row shorter
+/// than the header ends in a note that runs on past the columns.
+fn print_table(rows: &[Vec<String>]) {
+    let columns = rows[0].len();
+    let mut widths = vec![0; columns];
+    for row in rows {
+        let measured = if row.len() < columns {
+            row.len() - 1
+        } else {
+            columns
+        };
+        for (width, cell) in widths.iter_mut().zip(&row[..measured]) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    for row in rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(column, (cell, &width))| {
+                if column == 0 {
+                    format!("{cell:<width$}")
+                } else if row.len() < columns && column == row.len() - 1 {
+                    cell.clone()
+                } else {
+                    format!("{cell:>width$}")
+                }
+            })
+            .collect();
+        println!("{}", cells.join("  "));
+    }
+}
+
+/// The app a recording came from, going by the letters its folder name starts with.
+/// Folders still named by the time they started belong to none.
+fn app_name(recording: &str) -> Option<String> {
+    let letters: String = recording
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .collect();
+    (!letters.is_empty()).then(|| letters.to_lowercase())
+}
+
+fn minutes(time: Duration) -> String {
+    format!("{:.1} min", time.as_secs_f64() / 60.0)
 }
 
 fn plural(count: usize, what: &str) -> String {
