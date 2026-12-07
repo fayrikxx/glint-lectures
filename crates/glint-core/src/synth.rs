@@ -121,6 +121,73 @@ impl Canvas {
     }
 }
 
+impl Canvas {
+    /// The canvas with every pixel averaged with its neighbors, like a screen share that
+    /// hasn't sharpened yet.
+    pub(crate) fn blurred(&self) -> Canvas {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let mut pixels = self.pixels.clone();
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = [0u32; 3];
+                let mut count = 0;
+                for near_y in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                    for near_x in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                        let pixel = self.pixels[near_y * width + near_x];
+                        for (total, value) in sum.iter_mut().zip(pixel) {
+                            *total += u32::from(value);
+                        }
+                        count += 1;
+                    }
+                }
+                pixels[y * width + x] = sum.map(|total| ((total + count / 2) / count) as u8);
+            }
+        }
+        Canvas {
+            width: self.width,
+            height: self.height,
+            pixels,
+        }
+    }
+}
+
+/// `b` pushing `a` out to the left, `fraction` of the way. Both have to be the same size.
+pub(crate) fn slide_in(a: &Canvas, b: &Canvas, fraction: f64) -> Canvas {
+    let width = a.width as usize;
+    let shift = ((width as f64 * fraction).round() as usize).min(width);
+    let pixels = a
+        .pixels
+        .chunks(width)
+        .zip(b.pixels.chunks(width))
+        .flat_map(|(row_a, row_b)| row_a[shift..].iter().chain(&row_b[..shift]).copied())
+        .collect();
+    Canvas {
+        width: a.width,
+        height: a.height,
+        pixels,
+    }
+}
+
+/// The picture `t` of the way from `a` to `b`, as in a fade. Both have to be the same size.
+pub(crate) fn blend(a: &Canvas, b: &Canvas, t: f64) -> Canvas {
+    let pixels = a
+        .pixels
+        .iter()
+        .zip(&b.pixels)
+        .map(|(from, to)| {
+            [0, 1, 2].map(|channel| {
+                let (from, to) = (f64::from(from[channel]), f64::from(to[channel]));
+                (from + (to - from) * t).round() as u8
+            })
+        })
+        .collect();
+    Canvas {
+        width: a.width,
+        height: a.height,
+        pixels,
+    }
+}
+
 /// A slide: a title and `lines` lines of text. The same `seed` draws the same lines, so a
 /// slide with one more line is the same slide plus that line.
 pub(crate) fn slide(

@@ -7,6 +7,9 @@ pub(crate) const BLOCK_SIZE: usize = 16;
 const PIXEL_NOISE: u8 = 12;
 /// A block counts as changed when at least this many of its pixels did.
 const CHANGED_PIXELS: u32 = 8;
+/// For new content, a block's average color also has to move by more than this on some
+/// channel.
+const MEAN_SHIFT: u32 = 6;
 
 /// Which blocks differ between two analysis images of the same size, row by row, with
 /// [`block_columns`] blocks to a row.
@@ -39,8 +42,50 @@ pub(crate) fn changed_blocks(before: &RgbaImage, after: &RgbaImage) -> Vec<bool>
     changed
 }
 
+/// Which blocks show different content: enough of their pixels changed, and their average
+/// color moved too. A screen share that is still sharpening changes pixels along every
+/// edge, but leaves the averages where they were; new text moves them by tens of levels.
+pub(crate) fn content_changes(before: &RgbaImage, after: &RgbaImage) -> Vec<bool> {
+    let changed = changed_blocks(before, after);
+    let (means_before, means_after) = (block_means(before), block_means(after));
+    changed
+        .iter()
+        .zip(means_before.iter().zip(&means_after))
+        .map(|(&changed, (a, b))| {
+            changed && a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > MEAN_SHIFT)
+        })
+        .collect()
+}
+
+/// The average red, green and blue of every block, row by row.
+fn block_means(image: &RgbaImage) -> Vec<[u32; 3]> {
+    let width = image.width as usize;
+    let columns = block_columns(image.width);
+    let mut sums = vec![[0u32; 4]; block_count(image.width, image.height)];
+    if width == 0 {
+        return Vec::new();
+    }
+    for (y, row) in image.pixels.chunks(width * 4).enumerate() {
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+            let sum = &mut sums[y / BLOCK_SIZE * columns + x / BLOCK_SIZE];
+            sum[0] += u32::from(pixel[0]);
+            sum[1] += u32::from(pixel[1]);
+            sum[2] += u32::from(pixel[2]);
+            sum[3] += 1;
+        }
+    }
+    sums.iter()
+        .map(|&[r, g, b, count]| [r, g, b].map(|total| (total + count / 2) / count.max(1)))
+        .collect()
+}
+
 pub(crate) fn block_columns(width: u32) -> usize {
     (width as usize).div_ceil(BLOCK_SIZE)
+}
+
+/// How many blocks a `width` x `height` analysis image has.
+pub(crate) fn block_count(width: u32, height: u32) -> usize {
+    block_columns(width) * (height as usize).div_ceil(BLOCK_SIZE)
 }
 
 fn changed_pixels(before: &[u8], after: &[u8]) -> u32 {
@@ -159,5 +204,37 @@ mod tests {
     fn empty_images_have_no_blocks() {
         let empty = RgbaImage::default();
         assert!(changed_blocks(&empty, &empty).is_empty());
+        assert!(content_changes(&empty, &empty).is_empty());
+    }
+
+    #[test]
+    fn a_sharper_edge_is_not_new_content() {
+        // Black on the left, white on the right of one block; blurred, the edge spreads
+        // over a few columns but the block's average stays where it was.
+        let mut sharp = image(16, 16, [255, 255, 255, 255]);
+        let mut blurred = sharp.clone();
+        for y in 0..16 {
+            for x in 0..8 {
+                set(&mut sharp, x, y, [0, 0, 0, 255]);
+                set(&mut blurred, x, y, [0, 0, 0, 255]);
+            }
+            for (x, value) in [(6, 64), (7, 128), (8, 128), (9, 192)] {
+                set(&mut blurred, x, y, [value, value, value, 255]);
+            }
+        }
+        assert_eq!(changed_blocks(&blurred, &sharp), [true]);
+        assert_eq!(content_changes(&blurred, &sharp), [false]);
+    }
+
+    #[test]
+    fn new_text_is_new_content() {
+        let plain = image(32, 16, [250, 250, 250, 255]);
+        let mut text = plain.clone();
+        for y in 4..10 {
+            for x in 2..14 {
+                set(&mut text, x, y, [30, 30, 60, 255]);
+            }
+        }
+        assert_eq!(content_changes(&plain, &text), [true, false]);
     }
 }

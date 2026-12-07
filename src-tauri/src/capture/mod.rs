@@ -40,7 +40,9 @@ mod platform {
 const PREVIEW_MAX_SIZE: u32 = 960;
 /// How long a preview request waits for a new frame before it answers with just the state.
 const PREVIEW_WAIT: Duration = Duration::from_secs(1);
-const PREVIEW_HEADER_LEN: usize = 20;
+const PREVIEW_HEADER_LEN: usize = 28;
+/// How long the last preview reply waits for the analysis to make its last decision.
+const FINISH_WAIT: Duration = Duration::from_millis(500);
 
 // Frame ids keep growing across sessions. If they restarted, a UI still holding an id
 // from the previous session could wait forever for a "newer" frame of a static window.
@@ -67,6 +69,14 @@ pub enum CaptureState {
 }
 
 impl CaptureState {
+    /// The capture is over: the window closed, or capturing it failed.
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            CaptureState::WindowClosed | CaptureState::Failed { .. }
+        )
+    }
+
     /// The number a preview reply uses for this state. 0 means there's no capture.
     fn code(&self) -> u32 {
         match self {
@@ -298,15 +308,16 @@ pub async fn preview_frame(
     captures: State<'_, Captures>,
 ) -> Result<Response, String> {
     let Some((feed, analysis)) = captures.feed_and_analysis() else {
-        return Ok(Response::new(preview_reply(0, None)));
+        return Ok(Response::new(preview_reply(0, 0, None)));
     };
     let window = app.get_webview_window("main");
     let reply = blocking(move || {
         // Nobody can see the preview while Glint is minimized. Capture keeps going.
         if window.is_some_and(|window| window.is_minimized().unwrap_or(false)) {
             thread::sleep(PREVIEW_WAIT);
-            return preview_reply(feed.state().code(), None);
+            return preview_reply(feed.state().code(), analysis.slide_count(), None);
         }
+        let mut closed = false;
         let frame = match feed.frames.wait_newer(after, PREVIEW_WAIT) {
             SlotWait::Frame { id, frame } => {
                 // Read after the wait, so a crop set meanwhile already applies.
@@ -318,10 +329,21 @@ pub async fn preview_frame(
                 };
                 Some((id, image))
             }
-            SlotWait::TimedOut | SlotWait::Closed => None,
+            SlotWait::TimedOut => None,
+            SlotWait::Closed => {
+                closed = true;
+                None
+            }
         };
+        let state = feed.state();
+        // The analysis makes its last decision when the capture ends, and the UI stops
+        // asking after this reply, so it should carry the final number.
+        if closed || state.is_final() {
+            analysis.wait_finished(FINISH_WAIT);
+        }
         preview_reply(
-            feed.state().code(),
+            state.code(),
+            analysis.slide_count(),
             frame.as_ref().map(|(id, image)| (*id, image)),
         )
     })
@@ -329,9 +351,11 @@ pub async fn preview_frame(
     Ok(Response::new(reply))
 }
 
-/// Frame id (u64), width (u32), height (u32) and state (u32), all little-endian, then
-/// `width * height` RGBA pixels. Frame id 0 means there's no new frame in this reply.
-fn preview_reply(state: u32, frame: Option<(u64, &RgbaImage)>) -> Vec<u8> {
+/// Frame id (u64), width (u32), height (u32), state (u32), header length (u32) and
+/// number of slides (u32), all little-endian, then `width * height` RGBA pixels starting
+/// at the header length. Frame id 0 means there's no new frame in this reply. New fields
+/// only ever go at the end of the header, so the UI finds the pixels by its length.
+fn preview_reply(state: u32, slides: u64, frame: Option<(u64, &RgbaImage)>) -> Vec<u8> {
     let (id, width, height, pixels) = match frame {
         Some((id, image)) => (id, image.width, image.height, image.pixels.as_slice()),
         None => (0, 0, 0, [].as_slice()),
@@ -341,6 +365,8 @@ fn preview_reply(state: u32, frame: Option<(u64, &RgbaImage)>) -> Vec<u8> {
     reply.extend_from_slice(&width.to_le_bytes());
     reply.extend_from_slice(&height.to_le_bytes());
     reply.extend_from_slice(&state.to_le_bytes());
+    reply.extend_from_slice(&(PREVIEW_HEADER_LEN as u32).to_le_bytes());
+    reply.extend_from_slice(&u32::try_from(slides).unwrap_or(u32::MAX).to_le_bytes());
     reply.extend_from_slice(pixels);
     reply
 }
@@ -367,10 +393,12 @@ mod tests {
 
     #[test]
     fn preview_reply_without_frame_is_just_the_header() {
-        let reply = preview_reply(CaptureState::Minimized.code(), None);
-        assert_eq!(reply.len(), PREVIEW_HEADER_LEN);
+        let reply = preview_reply(CaptureState::Minimized.code(), 7, None);
+        assert_eq!(reply.len(), 28);
         assert_eq!(&reply[0..8], &0u64.to_le_bytes());
         assert_eq!(&reply[16..20], &2u32.to_le_bytes());
+        assert_eq!(&reply[20..24], &28u32.to_le_bytes());
+        assert_eq!(&reply[24..28], &7u32.to_le_bytes());
     }
 
     #[test]
@@ -396,11 +424,13 @@ mod tests {
             height: 1,
             pixels: vec![1, 2, 3, 255, 4, 5, 6, 255],
         };
-        let reply = preview_reply(1, Some((42, &image)));
+        let reply = preview_reply(1, 3, Some((42, &image)));
         assert_eq!(&reply[0..8], &42u64.to_le_bytes());
         assert_eq!(&reply[8..12], &2u32.to_le_bytes());
         assert_eq!(&reply[12..16], &1u32.to_le_bytes());
         assert_eq!(&reply[16..20], &1u32.to_le_bytes());
-        assert_eq!(&reply[PREVIEW_HEADER_LEN..], image.pixels.as_slice());
+        assert_eq!(&reply[20..24], &28u32.to_le_bytes());
+        assert_eq!(&reply[24..28], &3u32.to_le_bytes());
+        assert_eq!(&reply[28..], image.pixels.as_slice());
     }
 }

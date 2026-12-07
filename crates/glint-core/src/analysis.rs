@@ -1,13 +1,17 @@
 use std::mem;
 use std::time::Duration;
 
-use crate::blocks::changed_blocks;
+use crate::blocks::{block_columns, block_count, changed_blocks};
+use crate::components::{Blocks, drop_small};
+use crate::slides::{SlideEvent, Slides};
 use crate::{BgraFrame, CropArea, RgbaImage};
 
 /// How long the picture has to stay the same before it counts as still.
 const SETTLE_TIME: Duration = Duration::from_millis(1500);
 /// The analysis image's long side stays at or under this, for areas twice as long and more.
 const MAX_SIDE: usize = 768;
+/// When the capture ends, a picture that hasn't changed for this long gets decided on.
+const LAST_SETTLE_TIME: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisState {
@@ -18,7 +22,8 @@ pub enum AnalysisState {
     Paused,
 }
 
-/// Watches the slide area and tells whether it is still or changing.
+/// Watches the slide area, tells whether it is still or changing, and decides when a
+/// picture that stopped changing is a new slide.
 ///
 /// Time comes from the caller, as the time since the capture started, so tests don't have
 /// to sleep. A window that doesn't change sends no frames at all, so the caller also calls
@@ -28,11 +33,19 @@ pub struct Analysis {
     state: AnalysisState,
     since: Duration,
     last_change: Duration,
+    /// When the picture last changed. Unlike `last_change`, a pause ending doesn't move it.
+    changed_at: Duration,
     /// The state a pause interrupted.
     resume_to: AnalysisState,
     /// The analysis image of the last frame and the size and area it was made from.
     previous: RgbaImage,
     geometry: Option<Geometry>,
+    /// The picture at the last change, or the last time things settled. A fade whose steps
+    /// are too small to see from one frame to the next still adds up against it.
+    anchor: RgbaImage,
+    /// What changed in the last frame, with small spots split off.
+    blocks: Blocks,
+    slides: Slides,
     scratch: RgbaImage,
 }
 
@@ -50,9 +63,13 @@ impl Default for Analysis {
             state: AnalysisState::Changing,
             since: Duration::ZERO,
             last_change: Duration::ZERO,
+            changed_at: Duration::ZERO,
             resume_to: AnalysisState::Changing,
             previous: RgbaImage::default(),
             geometry: None,
+            anchor: RgbaImage::default(),
+            blocks: Blocks::default(),
+            slides: Slides::default(),
             scratch: RgbaImage::default(),
         }
     }
@@ -78,9 +95,34 @@ impl Analysis {
         (self.state == AnalysisState::Changing).then(|| self.last_change + SETTLE_TIME)
     }
 
+    /// How many slides there have been so far.
+    pub fn slide_count(&self) -> u64 {
+        self.slides.count()
+    }
+
+    /// The decisions made since the last call.
+    pub fn take_events(&mut self) -> Vec<SlideEvent> {
+        self.slides.take_events()
+    }
+
+    /// The analysis image of the last frame. A decision is always about this picture.
+    pub fn latest_picture(&self) -> &RgbaImage {
+        &self.previous
+    }
+
+    /// The 16x16 blocks of the latest picture that changed since the frame before: the
+    /// ones that counted, and the small spots that were left out. Row by row.
+    pub fn last_blocks(&self) -> (&[bool], &[bool]) {
+        (&self.blocks.kept, &self.blocks.dropped)
+    }
+
     /// Takes a frame that arrived at `now`, with `area` as the part of it slides are read
-    /// from. Frames that come in while paused are ignored, so the first one after the
-    /// pause is compared with the last one before it.
+    /// from.
+    ///
+    /// A frame counts as a change when, small spots aside, it differs from the frame
+    /// before, or when enough of it differs from the anchor. Frames that come in while
+    /// paused are ignored, so the first one after the pause is compared with the pictures
+    /// from before it.
     pub fn push(&mut self, frame: &BgraFrame, area: CropArea, now: Duration) {
         self.tick(now);
         if self.state == AnalysisState::Paused {
@@ -93,24 +135,60 @@ impl Analysis {
             height: frame.height(),
             area,
         });
-        // A resized window or a new crop gives a picture to compare against from now on,
-        // not a change: the old one isn't comparable pixel by pixel.
-        if geometry == self.geometry
-            && changed_blocks(&self.previous, &self.scratch).contains(&true)
-        {
+        let changed = if geometry == self.geometry {
+            let columns = block_columns(self.scratch.width);
+            self.blocks = drop_small(&changed_blocks(&self.previous, &self.scratch), columns);
+            self.blocks.kept.contains(&true) || {
+                // A cursor that moved since the anchor shows up twice against it, but
+                // still covers only a few blocks.
+                let against_anchor =
+                    drop_small(&changed_blocks(&self.anchor, &self.scratch), columns);
+                against_anchor.kept_count() >= slow_change_floor(&self.scratch)
+            }
+        } else {
+            // A resized window or a new crop can't be compared pixel by pixel with what came
+            // before, so whatever it shows has to settle again.
+            self.geometry = geometry;
+            self.blocks = Blocks::default();
+            self.slides.forget();
+            true
+        };
+        if changed {
             self.changed(now);
+            self.anchor.clone_from(&self.scratch);
         }
-        self.geometry = geometry;
         mem::swap(&mut self.previous, &mut self.scratch);
     }
 
-    /// Lets time pass: a changing picture becomes still once its deadline is reached.
+    /// Lets time pass: a changing picture becomes still once its deadline is reached, and
+    /// then gets decided on.
     pub fn tick(&mut self, now: Duration) {
         if let Some(deadline) = self.next_deadline()
             && now >= deadline
         {
-            self.state = AnalysisState::Still;
-            self.since = deadline;
+            self.settle(deadline);
+        }
+    }
+
+    /// The capture ended at `now`. A picture that was still changing gets decided on if it
+    /// hasn't changed for half a second, or the last slide would be lost when the window
+    /// closes right after it. A video still playing, or a paused window, gives nothing.
+    pub fn finish(&mut self, now: Duration) {
+        self.tick(now);
+        if self.state == AnalysisState::Changing
+            && now.saturating_sub(self.last_change) >= LAST_SETTLE_TIME
+        {
+            self.settle(now);
+        }
+    }
+
+    fn settle(&mut self, at: Duration) {
+        self.state = AnalysisState::Still;
+        self.since = at;
+        // Whatever is left over from a slow change shouldn't add up with later ones.
+        self.anchor.clone_from(&self.previous);
+        if self.geometry.is_some() {
+            self.slides.decide(&self.previous, at, self.changed_at);
         }
     }
 
@@ -138,6 +216,7 @@ impl Analysis {
             self.since = now;
         }
         self.last_change = now;
+        self.changed_at = now;
     }
 }
 
@@ -145,6 +224,14 @@ impl Analysis {
 pub(crate) fn analysis_image(frame: &BgraFrame, area: CropArea, out: &mut RgbaImage) {
     let (columns, rows) = area.pixels(frame.width(), frame.height());
     frame.shrink_into(area, shrink_factor(columns.len(), rows.len()), out);
+}
+
+/// How many blocks have to differ from the anchor for a slow change to count: 1% of the
+/// picture, and never fewer than 8.
+fn slow_change_floor(picture: &RgbaImage) -> usize {
+    block_count(picture.width, picture.height)
+        .div_ceil(100)
+        .max(8)
 }
 
 /// The shrink factor for an area of `width` x `height` pixels. It is at least 2, so
@@ -156,7 +243,7 @@ fn shrink_factor(width: usize, height: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth::{Canvas, Rng, slide};
+    use crate::synth::{Canvas, Rng, blend, slide};
     use std::time::Instant;
 
     const WHITE: [u8; 3] = [250, 250, 250];
@@ -360,27 +447,70 @@ mod tests {
     }
 
     #[test]
-    fn a_new_crop_or_window_size_is_not_a_change() {
+    fn a_new_crop_or_window_size_has_to_settle_again() {
+        // Pictures of different sizes can't be compared, so the new one counts as a change.
         let mut analysis = settled_on(&page(3));
         let top_half = CropArea::new(0.0, 0.0, 1.0, 0.5).unwrap();
         analysis.push(&page(3), top_half, at(5.0));
-        assert_eq!(analysis.state(), AnalysisState::Still);
+        assert_eq!(analysis.state(), AnalysisState::Changing);
+        assert_eq!(analysis.next_deadline(), Some(at(6.5)));
 
         let bigger = slide(800, 450, WHITE, INK, 3, 7).frame();
         analysis.push(&bigger, top_half, at(6.0));
+        assert_eq!(analysis.next_deadline(), Some(at(7.5)));
+        analysis.tick(at(7.5));
         assert_eq!(analysis.state(), AnalysisState::Still);
 
-        // The new size is the reference from now on.
-        let changed = slide(800, 450, WHITE, INK, 4, 7).frame();
-        analysis.push(&changed, CropArea::WHOLE, at(7.0));
+        // Later frames are compared with the new size.
+        analysis.push(&bigger, top_half, at(8.0));
         assert_eq!(analysis.state(), AnalysisState::Still);
-        analysis.push(&changed, CropArea::WHOLE, at(7.25));
-        analysis.push(
-            &slide(800, 450, WHITE, INK, 5, 7).frame(),
-            CropArea::WHOLE,
-            at(7.5),
-        );
+    }
+
+    #[test]
+    fn a_fade_too_slow_to_see_between_frames_still_counts() {
+        // 8 levels a frame stays under the noise threshold from one frame to the next, but
+        // adds up against the anchor.
+        let before = slide(1280, 720, [60, 60, 60], [100, 100, 100], 4, 3);
+        let after = slide(1280, 720, [140, 140, 140], [100, 100, 100], 4, 3);
+        let mut frames = vec![before.frame()];
+        frames.extend((1..=10).map(|step| blend(&before, &after, f64::from(step) / 10.0).frame()));
+
+        let pictures: Vec<RgbaImage> = frames
+            .iter()
+            .map(|frame| {
+                let mut picture = RgbaImage::default();
+                analysis_image(frame, CropArea::WHOLE, &mut picture);
+                picture
+            })
+            .collect();
+        for pair in pictures.windows(2) {
+            assert!(!changed_blocks(&pair[0], &pair[1]).contains(&true));
+        }
+
+        let mut analysis = settled_on(&frames[0]);
+        for (step, frame) in frames.iter().enumerate().skip(1) {
+            analysis.push(frame, CropArea::WHOLE, at(10.0 + 0.25 * step as f64));
+        }
+        // Every second step adds up to more than the threshold, the last one at 12.5 s.
         assert_eq!(analysis.state(), AnalysisState::Changing);
+        assert_eq!(analysis.next_deadline(), Some(at(14.0)));
+    }
+
+    #[test]
+    fn a_cursor_drifting_over_a_still_slide_changes_nothing() {
+        let canvas = slide(1280, 720, WHITE, INK, 5, 7);
+        let mut analysis = settled_on(&canvas.frame());
+        for step in 0..40u32 {
+            // 16x24 here is 8x12 in the analysis picture, moving 8 of its pixels a frame.
+            let mut frame = canvas.clone();
+            frame.fill(200 + step * 16, 300, 16, 24, [20, 20, 20]);
+            analysis.push(
+                &frame.frame(),
+                CropArea::WHOLE,
+                at(10.0 + f64::from(step) * 0.25),
+            );
+            assert_eq!(analysis.state(), AnalysisState::Still, "step {step}");
+        }
     }
 
     #[test]

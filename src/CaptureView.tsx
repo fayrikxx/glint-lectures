@@ -11,7 +11,8 @@ const COVERED = 4;
 const WINDOW_CLOSED = 5;
 const FAILED = 6;
 
-const PREVIEW_HEADER_LEN = 20;
+// Older replies end their header here; newer ones say how long it is.
+const SHORT_HEADER_LEN = 20;
 // A drag smaller than this, as a share of the width or height, is a stray click.
 const MIN_CROP_SIZE = 0.02;
 
@@ -48,6 +49,7 @@ export default function CaptureView({ sessionId, target, initialCrop, onStop }: 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [state, setState] = useState(CAPTURING);
   const [frameSize, setFrameSize] = useState<Size | null>(null);
+  const [slides, setSlides] = useState(0);
   const [failure, setFailure] = useState<string | null>(null);
 
   // `crop` is the area Rust uses. While editing, `draft` is the box on screen until Done.
@@ -89,16 +91,19 @@ export default function CaptureView({ sessionId, target, initialCrop, onStop }: 
           return;
         }
 
-        const header = new DataView(reply, 0, PREVIEW_HEADER_LEN);
+        const header = new DataView(reply);
         const id = Number(header.getBigUint64(0, true));
         const width = header.getUint32(8, true);
         const height = header.getUint32(12, true);
         const code = header.getUint32(16, true);
+        // Fields only get added at the end of the header, so the pixels start where it says.
+        const headerLen = reply.byteLength >= 24 ? header.getUint32(20, true) : SHORT_HEADER_LEN;
         setState(code);
+        setSlides(headerLen >= 28 ? header.getUint32(24, true) : 0);
 
         if (id !== 0) {
           after = id;
-          drawFrame(canvasRef.current, reply, width, height);
+          drawFrame(canvasRef.current, reply, headerLen, width, height);
           setFrameSize((old) =>
             old?.width === width && old.height === height ? old : { width, height },
           );
@@ -191,7 +196,7 @@ export default function CaptureView({ sessionId, target, initialCrop, onStop }: 
 
   const shownBox = cropping ? (dragBox ?? draft) : null;
 
-  let note = statusText(state, failure);
+  let note = withSlides(statusText(state, failure), slides);
   if (cropError) {
     note = `Couldn't set the crop: ${cropError}`;
   } else if (cropping && state === CAPTURING) {
@@ -284,6 +289,7 @@ export default function CaptureView({ sessionId, target, initialCrop, onStop }: 
 function drawFrame(
   canvas: HTMLCanvasElement | null,
   reply: ArrayBuffer,
+  offset: number,
   width: number,
   height: number,
 ) {
@@ -295,7 +301,7 @@ function drawFrame(
     canvas.width = width;
     canvas.height = height;
   }
-  const pixels = new Uint8ClampedArray(reply, PREVIEW_HEADER_LEN, width * height * 4);
+  const pixels = new Uint8ClampedArray(reply, offset, width * height * 4);
   context.putImageData(new ImageData(pixels, width, height), 0, 0);
 }
 
@@ -346,6 +352,14 @@ function devLine(analysis: AnalysisReport): string {
     parts.push(analysis.recording);
   }
   return parts.join(" · ");
+}
+
+/** `Capturing.` becomes `Capturing. 7 slides.` once there are any. */
+function withSlides(text: string, slides: number): string {
+  if (slides === 0) {
+    return text;
+  }
+  return `${text} ${slides} ${slides === 1 ? "slide" : "slides"}.`;
 }
 
 function statusText(state: number, failure: string | null): string {

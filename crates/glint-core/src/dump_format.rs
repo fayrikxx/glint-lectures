@@ -71,6 +71,8 @@ pub enum Event {
     /// The analysis paused: the window got minimized, or covered and stopped drawing.
     Pause,
     Resume,
+    /// The capture ended. Recordings made before this was written don't have it.
+    End,
 }
 
 impl EventRow {
@@ -80,6 +82,7 @@ impl EventRow {
         let event = match self.event {
             Event::Pause => "pause",
             Event::Resume => "resume",
+            Event::End => "end",
         };
         format!("{},{event}", self.ms)
     }
@@ -91,6 +94,7 @@ impl EventRow {
         let event = match event.trim() {
             "pause" => Event::Pause,
             "resume" => Event::Resume,
+            "end" => Event::End,
             other => return Err(format!("unknown event {other:?}")),
         };
         Ok(Self {
@@ -260,6 +264,10 @@ mod tests {
             EventRow {
                 ms: 9000,
                 event: Event::Resume,
+            },
+            EventRow {
+                ms: 12000,
+                event: Event::End,
             },
         ];
         let lines: Vec<String> = events.iter().map(EventRow::to_line).collect();

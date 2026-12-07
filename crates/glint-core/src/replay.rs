@@ -2,8 +2,8 @@ use std::mem;
 use std::time::Duration;
 
 use crate::analysis::analysis_image;
-use crate::blocks::{BLOCK_SIZE, block_columns, changed_blocks, channel_change};
-use crate::{Analysis, AnalysisState, BgraFrame, CropArea, RgbaImage};
+use crate::blocks::{BLOCK_SIZE, block_columns, channel_change};
+use crate::{Analysis, AnalysisState, BgraFrame, CropArea, RgbaImage, SlideEvent, SlideKind};
 
 /// One thing that happened in a recorded capture.
 #[derive(Debug, Clone, Copy)]
@@ -16,22 +16,30 @@ pub enum Step<'a> {
     Resume,
 }
 
+/// A decision the analysis made, with the picture it was about.
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub event: SlideEvent,
+    pub picture: RgbaImage,
+}
+
 /// Runs a recorded capture through [`Analysis`] the way the analysis thread does, and
-/// keeps numbers about it: when the state changed, the gaps between frames, and how much
-/// the picture shimmers while the analysis sees no change.
+/// keeps numbers about it: when the state changed, what got decided, the gaps between
+/// frames, and how much the picture shimmers while the analysis sees no change.
 #[derive(Debug)]
 pub struct Replay {
     analysis: Analysis,
     changes: Vec<(Duration, AnalysisState)>,
+    events: Vec<SlideEvent>,
     frames: usize,
     last_frame: Option<Duration>,
     gaps: Vec<Duration>,
     /// How many pixel pairs of still frames had each biggest channel difference.
     noise: [u64; 256],
-    /// The last frame's analysis image, what it was made from, and its changed blocks.
+    /// The replay's own copy of the last frame's analysis image, and what it was made from,
+    /// for the noise numbers. Unlike the analysis, it also takes frames during a pause.
     image: RgbaImage,
     geometry: Option<(u32, u32, CropArea)>,
-    blocks: Vec<bool>,
     scratch: RgbaImage,
 }
 
@@ -41,13 +49,13 @@ impl Default for Replay {
         Self {
             changes: vec![(analysis.since(), analysis.state())],
             analysis,
+            events: Vec::new(),
             frames: 0,
             last_frame: None,
             gaps: Vec::new(),
             noise: [0; 256],
             image: RgbaImage::default(),
             geometry: None,
-            blocks: Vec::new(),
             scratch: RgbaImage::default(),
         }
     }
@@ -58,58 +66,69 @@ impl Replay {
         Self::default()
     }
 
-    /// Feeds what happened at `now`. Steps have to come in time order.
-    pub fn step(&mut self, now: Duration, step: Step<'_>) {
+    /// Feeds what happened at `now` and returns what got decided. Steps have to come in
+    /// time order.
+    pub fn step(&mut self, now: Duration, step: Step<'_>) -> Vec<Decision> {
         self.analysis.tick(now);
         self.note_change();
+        // Decisions happen as time passes, before the next frame is looked at, so the
+        // latest picture is still the one they were about.
+        let mut decisions = self.decisions();
         match step {
             Step::Frame { frame, area } => self.frame(now, frame, area),
             Step::Pause => self.analysis.set_running(now, false),
             Step::Resume => self.analysis.set_running(now, true),
         }
         self.note_change();
+        decisions.extend(self.decisions());
+        decisions
     }
 
-    /// The last frame's analysis image with the blocks that changed tinted red, or `None`
-    /// if none did. `replay --debug` saves these.
-    pub fn changed_blocks_image(&self) -> Option<RgbaImage> {
-        if !self.blocks.contains(&true) {
+    /// The analysis image of the last frame the analysis took.
+    pub fn latest_picture(&self) -> &RgbaImage {
+        self.analysis.latest_picture()
+    }
+
+    /// The latest picture with the blocks that changed in it tinted: red where they
+    /// counted, blue where they were left out as small spots. `None` if nothing changed.
+    /// `replay --debug` saves these.
+    pub fn debug_image(&self) -> Option<RgbaImage> {
+        let (kept, dropped) = self.analysis.last_blocks();
+        if !kept.contains(&true) && !dropped.contains(&true) {
             return None;
         }
-        let mut image = self.image.clone();
-        let (width, height) = (image.width as usize, image.height as usize);
-        let columns = block_columns(image.width);
-        for (index, _) in self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, changed)| **changed)
-        {
-            let (left, top) = (index % columns * BLOCK_SIZE, index / columns * BLOCK_SIZE);
-            for y in top..(top + BLOCK_SIZE).min(height) {
-                for x in left..(left + BLOCK_SIZE).min(width) {
-                    let pixel = &mut image.pixels[(y * width + x) * 4..][..3];
-                    // Halfway to red, so the slide still shows through.
-                    pixel[0] = pixel[0] / 2 + 128;
-                    pixel[1] /= 2;
-                    pixel[2] /= 2;
-                }
-            }
-        }
+        let mut image = self.analysis.latest_picture().clone();
+        tint(&mut image, kept, 0);
+        tint(&mut image, dropped, 2);
         Some(image)
     }
 
-    /// Lets the time run to `end` and sums everything up.
-    pub fn finish(mut self, end: Duration) -> ReplayReport {
-        self.analysis.tick(end);
+    /// Ends the capture at `end`, which may make a last decision, and sums everything up.
+    pub fn finish(mut self, end: Duration) -> (ReplayReport, Vec<Decision>) {
+        self.analysis.finish(end);
         self.note_change();
-        ReplayReport {
+        let decisions = self.decisions();
+        let report = ReplayReport {
             frames: self.frames,
             end,
             changes: self.changes,
+            events: self.events,
             gaps: self.gaps,
             noise: self.noise,
-        }
+        };
+        (report, decisions)
+    }
+
+    fn decisions(&mut self) -> Vec<Decision> {
+        let events = self.analysis.take_events();
+        self.events.extend(&events);
+        events
+            .into_iter()
+            .map(|event| Decision {
+                event,
+                picture: self.analysis.latest_picture().clone(),
+            })
+            .collect()
     }
 
     fn frame(&mut self, now: Duration, frame: &BgraFrame, area: CropArea) {
@@ -127,13 +146,8 @@ impl Replay {
         // measure. It costs a second shrink per frame, which only matters offline.
         analysis_image(frame, area, &mut self.scratch);
         let geometry = Some((frame.width(), frame.height(), area));
-        if geometry == self.geometry {
-            self.blocks = changed_blocks(&self.image, &self.scratch);
-            if was_still && still {
-                self.count_noise();
-            }
-        } else {
-            self.blocks.clear();
+        if geometry == self.geometry && was_still && still {
+            self.count_noise();
         }
         self.geometry = geometry;
         mem::swap(&mut self.image, &mut self.scratch);
@@ -155,6 +169,28 @@ impl Replay {
     }
 }
 
+/// Tints the blocks marked in `blocks` halfway towards full `channel`, so the picture still
+/// shows through.
+fn tint(image: &mut RgbaImage, blocks: &[bool], channel: usize) {
+    let (width, height) = (image.width as usize, image.height as usize);
+    let columns = block_columns(image.width);
+    for (index, _) in blocks.iter().enumerate().filter(|(_, marked)| **marked) {
+        let (left, top) = (index % columns * BLOCK_SIZE, index / columns * BLOCK_SIZE);
+        for y in top..(top + BLOCK_SIZE).min(height) {
+            for x in left..(left + BLOCK_SIZE).min(width) {
+                let pixel = &mut image.pixels[(y * width + x) * 4..][..3];
+                for (index, value) in pixel.iter_mut().enumerate() {
+                    *value = if index == channel {
+                        *value / 2 + 128
+                    } else {
+                        *value / 2
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// What a replayed capture did.
 #[derive(Debug, Clone)]
 pub struct ReplayReport {
@@ -163,11 +199,30 @@ pub struct ReplayReport {
     pub end: Duration,
     /// Every state the analysis went through, with the time it began.
     pub changes: Vec<(Duration, AnalysisState)>,
+    /// Every decision, in order.
+    pub events: Vec<SlideEvent>,
     gaps: Vec<Duration>,
     noise: [u64; 256],
 }
 
 impl ReplayReport {
+    pub fn count(&self, kind: SlideKind) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.kind == kind)
+            .count()
+    }
+
+    /// The most edits in a row without a new slide. A long run can mean that small
+    /// changes, each too small for a new slide, added up to one.
+    pub fn longest_edit_run(&self) -> usize {
+        self.events
+            .split(|event| event.kind == SlideKind::New)
+            .map(<[SlideEvent]>::len)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// How many times the analysis entered `state`.
     pub fn times_in(&self, state: AnalysisState) -> usize {
         self.changes.iter().filter(|(_, s)| *s == state).count()
@@ -256,19 +311,14 @@ mod tests {
     fn replay(steps: &[(Duration, Option<BgraFrame>, Option<Step<'static>>)]) -> ReplayReport {
         let mut replay = Replay::new();
         for (now, frame, step) in steps {
-            match (frame, step) {
-                (Some(frame), _) => replay.step(
-                    *now,
-                    Step::Frame {
-                        frame,
-                        area: CropArea::WHOLE,
-                    },
-                ),
-                (None, Some(step)) => replay.step(*now, *step),
-                (None, None) => {}
-            }
+            let step = match (frame, step) {
+                (Some(frame), _) => frame_step(frame),
+                (None, Some(step)) => *step,
+                (None, None) => continue,
+            };
+            replay.step(*now, step);
         }
-        replay.finish(at(40.0))
+        replay.finish(at(40.0)).0
     }
 
     #[test]
@@ -282,26 +332,31 @@ mod tests {
         let steps = lecture();
         let mut analysis = Analysis::new();
         let mut changes = vec![(analysis.since(), analysis.state())];
-        let mut note = |analysis: &Analysis| {
+        let mut events = Vec::new();
+        let mut note = |analysis: &mut Analysis| {
             if changes.last().map(|&(_, state)| state) != Some(analysis.state()) {
                 changes.push((analysis.since(), analysis.state()));
             }
+            events.extend(analysis.take_events());
         };
         for (now, frame, step) in &steps {
             analysis.tick(*now);
-            note(&analysis);
+            note(&mut analysis);
             match (frame, step) {
                 (Some(frame), _) => analysis.push(frame, CropArea::WHOLE, *now),
                 (None, Some(Step::Pause)) => analysis.set_running(*now, false),
                 (None, Some(Step::Resume)) => analysis.set_running(*now, true),
                 _ => {}
             }
-            note(&analysis);
+            note(&mut analysis);
         }
-        analysis.tick(at(40.0));
-        note(&analysis);
+        analysis.finish(at(40.0));
+        note(&mut analysis);
 
-        assert_eq!(replay(&steps).changes, changes);
+        let report = replay(&steps);
+        assert_eq!(report.changes, changes);
+        assert_eq!(report.events, events);
+        assert_eq!(report.count(SlideKind::New), 3);
     }
 
     #[test]
@@ -349,31 +404,81 @@ mod tests {
         assert_eq!(report.gap_percentile(1.0), Some(at(15.25)));
     }
 
+    fn frame_step(frame: &BgraFrame) -> Step<'_> {
+        Step::Frame {
+            frame,
+            area: CropArea::WHOLE,
+        }
+    }
+
     #[test]
     fn the_debug_image_shows_changed_blocks() {
         let mut replay = Replay::new();
-        let area = CropArea::WHOLE;
-        replay.step(
-            at(0.0),
-            Step::Frame {
-                frame: &page(3),
-                area,
-            },
-        );
-        assert!(replay.changed_blocks_image().is_none());
-        replay.step(
-            at(5.0),
-            Step::Frame {
-                frame: &page(4),
-                area,
-            },
-        );
-        let image = replay.changed_blocks_image().unwrap();
+        replay.step(at(0.0), frame_step(&page(3)));
+        assert!(replay.debug_image().is_none());
+        replay.step(at(5.0), frame_step(&page(4)));
+        let image = replay.debug_image().unwrap();
         assert!(
             image
                 .pixels
                 .chunks(4)
                 .any(|pixel| pixel[0] >= 128 && pixel[1] < 128)
         );
+    }
+
+    #[test]
+    fn a_decision_comes_with_the_picture_it_was_about() {
+        let (first, second) = (page(3), page(4));
+        let picture_of = |frame: &BgraFrame| {
+            let mut picture = RgbaImage::default();
+            analysis_image(frame, CropArea::WHOLE, &mut picture);
+            picture
+        };
+        let mut replay = Replay::new();
+        assert!(replay.step(at(0.0), frame_step(&first)).is_empty());
+        // Slide 1 got decided at 1.5 s, before the second page came in.
+        let decisions = replay.step(at(5.0), frame_step(&second));
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].event.number, 1);
+        assert_eq!(decisions[0].picture, picture_of(&first));
+
+        let (report, decisions) = replay.finish(at(40.0));
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].picture, picture_of(&second));
+        assert_eq!(report.events.len(), 2);
+    }
+
+    #[test]
+    fn the_end_of_a_recording_can_keep_the_last_slide() {
+        let mut replay = Replay::new();
+        replay.step(at(0.0), frame_step(&page(3)));
+        replay.step(at(5.0), frame_step(&page(4)));
+        let (report, decisions) = replay.finish(at(5.6));
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].event.at, at(5.6));
+        assert_eq!(report.count(SlideKind::New), 2);
+    }
+
+    #[test]
+    fn edit_runs_are_counted() {
+        let event = |kind| SlideEvent {
+            at: Duration::ZERO,
+            changed_at: Duration::ZERO,
+            number: 1,
+            kind,
+            after_geometry_change: false,
+            blocks: 3,
+        };
+        let (new, edit) = (event(SlideKind::New), event(SlideKind::Edit));
+        let report = ReplayReport {
+            frames: 0,
+            end: Duration::ZERO,
+            changes: Vec::new(),
+            events: vec![new, edit, edit, new, edit, edit, edit, new],
+            gaps: Vec::new(),
+            noise: [0; 256],
+        };
+        assert_eq!(report.count(SlideKind::Edit), 5);
+        assert_eq!(report.longest_edit_run(), 3);
     }
 }

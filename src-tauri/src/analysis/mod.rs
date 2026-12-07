@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,8 @@ mod dump {
 
         pub(super) fn running(&mut self, _now: Duration, _running: bool) {}
 
+        pub(super) fn end(&mut self, _now: Duration) {}
+
         pub(super) fn status(&self) -> Option<String> {
             None
         }
@@ -51,11 +53,16 @@ pub struct Shared {
     /// The part of the window slides are read from. `None` means the whole window.
     crop: Mutex<Option<CropArea>>,
     status: Mutex<Status>,
+    /// Set once the thread has made its last decision, so the last preview reply can carry
+    /// the final number of slides.
+    finished: Mutex<bool>,
+    finished_changed: Condvar,
 }
 
 struct Status {
     state: AnalysisState,
     since: Instant,
+    slides: u64,
     ms_per_frame: Option<f64>,
     busy: f64,
     skipped: u64,
@@ -69,6 +76,7 @@ pub struct AnalysisReport {
     state: &'static str,
     /// How long the state has lasted so far.
     seconds: f64,
+    slides: u64,
     /// The median time a frame took over the last minute.
     ms_per_frame: Option<f64>,
     /// Percent of the time spent analyzing since the capture started. It's time on the
@@ -87,11 +95,14 @@ impl Default for Shared {
             status: Mutex::new(Status {
                 state: AnalysisState::Changing,
                 since: Instant::now(),
+                slides: 0,
                 ms_per_frame: None,
                 busy: 0.0,
                 skipped: 0,
                 recording: None,
             }),
+            finished: Mutex::new(false),
+            finished_changed: Condvar::new(),
         }
     }
 }
@@ -114,11 +125,29 @@ impl Shared {
                 AnalysisState::Paused => "paused",
             },
             seconds: status.since.elapsed().as_secs_f64(),
+            slides: status.slides,
             ms_per_frame: status.ms_per_frame,
             busy: status.busy,
             skipped: status.skipped,
             recording: status.recording.clone(),
         }
+    }
+
+    pub fn slide_count(&self) -> u64 {
+        lock(&self.status).slides
+    }
+
+    /// Waits up to `timeout` for the thread to make its last decision.
+    pub fn wait_finished(&self, timeout: Duration) {
+        let finished = lock(&self.finished);
+        let _ = self
+            .finished_changed
+            .wait_timeout_while(finished, timeout, |finished| !*finished);
+    }
+
+    fn mark_finished(&self) {
+        *lock(&self.finished) = true;
+        self.finished_changed.notify_all();
     }
 }
 
@@ -177,7 +206,14 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
         // Frames are timed when they get here. On Windows that can be up to one capture
         // tick (250 ms) after they were drawn, which is fine next to 1.5 s of stillness.
         let now = started.elapsed();
-        let should_run = pause.should_run(&feed.state(), frame.is_some());
+        let state = feed.state();
+        // A closed window or a failed capture is the end, not a pause: what's left gets
+        // decided below. On macOS the capture can take seconds to stop after that, and a
+        // pause meanwhile would lose the last slide.
+        if state.is_final() {
+            break;
+        }
+        let should_run = pause.should_run(&state, frame.is_some());
         if should_run != running {
             analysis.set_running(now, should_run);
             recorder.running(now, should_run);
@@ -197,16 +233,36 @@ fn run(feed: &CaptureFeed, shared: &Shared) {
         }
         analysis.tick(now);
         load.worked(now, working.elapsed(), with_frame);
-
-        *lock(&shared.status) = Status {
-            state: analysis.state(),
-            since: started + analysis.since(),
-            ms_per_frame: load.per_frame(now).map(|time| time.as_secs_f64() * 1000.0),
-            busy: load.busy_share(now) * 100.0,
-            skipped: load.skipped(),
-            recording: recorder.status(),
-        };
+        // Only the number of slides is shown so far, so the events aren't kept.
+        let _ = analysis.take_events();
+        publish(shared, &analysis, &load, &recorder, started, now);
     }
+
+    let now = started.elapsed();
+    analysis.finish(now);
+    let _ = analysis.take_events();
+    recorder.end(now);
+    publish(shared, &analysis, &load, &recorder, started, now);
+    shared.mark_finished();
+}
+
+fn publish(
+    shared: &Shared,
+    analysis: &Analysis,
+    load: &Load,
+    recorder: &Recorder,
+    started: Instant,
+    now: Duration,
+) {
+    *lock(&shared.status) = Status {
+        state: analysis.state(),
+        since: started + analysis.since(),
+        slides: analysis.slide_count(),
+        ms_per_frame: load.per_frame(now).map(|time| time.as_secs_f64() * 1000.0),
+        busy: load.busy_share(now) * 100.0,
+        skipped: load.skipped(),
+        recording: recorder.status(),
+    };
 }
 
 /// Decides whether analysis runs. A covered or hidden window keeps running as long as it
@@ -327,6 +383,28 @@ mod tests {
         feed.frames.close();
         drop(thread);
         assert!(closed_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_window_closed_right_after_a_change_keeps_its_slide() {
+        use crate::capture::next_frame_id;
+
+        let feed = Arc::new(CaptureFeed::new());
+        let shared = Arc::new(Shared::default());
+        let thread = start(Arc::clone(&feed), Arc::clone(&shared)).unwrap();
+        let frame = |value| BgraFrame::new(320, 180, vec![value; 320 * 180 * 4]).unwrap();
+        feed.frames.publish(next_frame_id(), frame(40));
+        thread::sleep(Duration::from_millis(100));
+        feed.frames.publish(next_frame_id(), frame(200));
+        // Still for more than half a second when the window closes. The thread notices
+        // that at its next state check, while the frame slot is still open.
+        thread::sleep(Duration::from_millis(700));
+        feed.set_state(CaptureState::WindowClosed);
+
+        shared.wait_finished(Duration::from_secs(2));
+        assert_eq!(shared.slide_count(), 1);
+        feed.frames.close();
+        drop(thread);
     }
 
     #[cfg(windows)]
