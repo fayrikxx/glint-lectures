@@ -89,6 +89,11 @@ impl Replay {
         self.analysis.latest_picture()
     }
 
+    /// When the latest picture last changed, which for a still one is when it showed up.
+    pub fn changed_at(&self) -> Duration {
+        self.analysis.changed_at()
+    }
+
     /// The latest picture with the blocks that changed in it tinted: red where they
     /// counted, blue where they were left out as small spots. `None` if nothing changed.
     /// `replay --debug` saves these.

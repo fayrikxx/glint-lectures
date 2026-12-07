@@ -110,6 +110,11 @@ impl Analysis {
         &self.previous
     }
 
+    /// When the picture last changed. For a still picture that is when it showed up.
+    pub fn changed_at(&self) -> Duration {
+        self.changed_at
+    }
+
     /// The 16x16 blocks of the latest picture that changed since the frame before: the
     /// ones that counted, and the small spots that were left out. Row by row.
     pub fn last_blocks(&self) -> (&[bool], &[bool]) {
@@ -289,6 +294,19 @@ mod tests {
         analysis.tick(at(11.5));
         assert_eq!(analysis.state(), AnalysisState::Still);
         assert_eq!(analysis.since(), at(11.5));
+    }
+
+    #[test]
+    fn remembers_when_the_picture_last_changed() {
+        let mut analysis = settled_on(&page(3));
+        assert_eq!(analysis.changed_at(), at(0.0));
+        analysis.push(&page(4), CropArea::WHOLE, at(10.0));
+        analysis.tick(at(12.0));
+        assert_eq!(analysis.changed_at(), at(10.0));
+        // After a pause the picture has to settle again, but it didn't change.
+        analysis.set_running(at(13.0), false);
+        analysis.set_running(at(20.0), true);
+        assert_eq!(analysis.changed_at(), at(10.0));
     }
 
     #[test]

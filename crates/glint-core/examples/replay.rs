@@ -22,7 +22,8 @@ const STRIP_EVERY_MS: u64 = 5000;
 /// - `report.csv`: the same numbers;
 /// - `candidates.csv`: every decision in the format of `labels.csv`, as a start for labeling;
 /// - `slides\`: the picture of every decision;
-/// - `strip\`: the picture every 5 s, to look for slides the analysis missed;
+/// - `strip\`: the picture at every 5 s mark when it changed, named with when it showed up,
+///   to look for slides the analysis missed;
 /// - with `--debug`, `debug\`: every frame that changed, with the changed blocks tinted.
 fn main() -> ExitCode {
     let mut recording = None;
@@ -84,7 +85,7 @@ fn run(recording: &Path, debug: bool) -> Result<(), String> {
                 decided.save(&replay.step(Duration::from_millis(event.ms), step))?;
             }
         }
-        strip.catch_up(row.ms, replay.latest_picture())?;
+        strip.catch_up(row.ms, replay.latest_picture(), replay.changed_at())?;
         now_ms = row.ms;
         if !row.saved {
             dropped += 1;
@@ -167,11 +168,13 @@ impl Decided {
 }
 
 /// Saves the latest picture at every mark of the recording's time, but only when it
-/// changed, so slides the analysis missed can be found by looking through them.
+/// changed, so slides the analysis missed can be found by looking through them. The file
+/// name says when the picture showed up, which is the time to label it with.
 struct Strip {
     dir: PathBuf,
     next_ms: u64,
-    last: Option<RgbaImage>,
+    /// When the picture saved last showed up. Codec noise alone doesn't move it.
+    last: Option<Duration>,
 }
 
 impl Strip {
@@ -184,13 +187,22 @@ impl Strip {
     }
 
     /// Saves the marks up to `now_ms`. `picture` is the last frame before now, which is
-    /// also the last one at or before each of those marks.
-    fn catch_up(&mut self, now_ms: u64, picture: &RgbaImage) -> Result<(), String> {
+    /// also the last one at or before each of those marks, and it showed up at `shown`.
+    fn catch_up(
+        &mut self,
+        now_ms: u64,
+        picture: &RgbaImage,
+        shown: Duration,
+    ) -> Result<(), String> {
         while self.next_ms <= now_ms {
-            if picture.width > 0 && self.last.as_ref() != Some(picture) {
-                let file = format!("{:05}s.png", self.next_ms / 1000);
+            if picture.width > 0 && self.last != Some(shown) {
+                let file = format!(
+                    "{:05}s-appeared-{:.1}s.png",
+                    self.next_ms / 1000,
+                    shown.as_secs_f64()
+                );
                 save_png(&self.dir.join(file), picture)?;
-                self.last = Some(picture.clone());
+                self.last = Some(shown);
             }
             self.next_ms += STRIP_EVERY_MS;
         }
